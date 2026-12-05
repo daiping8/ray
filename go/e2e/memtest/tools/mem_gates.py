@@ -19,6 +19,13 @@ EXPECTED_CATEGORIES = {
     "dashboard_agent",
     "worker",
     "other",
+    # Head-side control-plane components and helpers that legitimately appear
+    # in head timelines but are not judged components.
+    "dashboard_head",
+    "gcs_server",
+    "autoscaler_monitor",
+    "client_server",
+    "sampler",
 }
 JUDGED = ["raylet", "ray_start", "log_monitor", "runtime_env_agent", "dashboard_agent"]
 MIN_LOAD_SAMPLES = 50
