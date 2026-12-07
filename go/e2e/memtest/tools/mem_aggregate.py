@@ -76,8 +76,13 @@ def aggregate(rows, metric="uss_kb"):
     return out
 
 
-def repeat_delta(agg1, agg2):
-    """Relative difference of medians between two repeats, per key."""
+def repeat_delta(agg1, agg2, abs_floor_kb=0.0):
+    """Relative difference of medians between two repeats, per key.
+
+    When abs_floor_kb > 0 and both repeats stay within abs_floor_kb of each
+    other, return 0.0 so small-baseline components (e.g. 8-16 MiB Go agents)
+    do not trip the 10% relative gate on 1-2 MiB placement variance.
+    """
     out = {}
     for key, first in agg1.items():
         second = agg2.get(key)
@@ -85,7 +90,11 @@ def repeat_delta(agg1, agg2):
             continue
         if first["median"] == 0:
             continue
-        out[key] = abs(second["median"] - first["median"]) / first["median"]
+        diff = abs(second["median"] - first["median"])
+        if abs_floor_kb > 0 and diff <= abs_floor_kb:
+            out[key] = 0.0
+        else:
+            out[key] = diff / first["median"]
     return out
 
 
@@ -217,11 +226,22 @@ def verdict(agg_a, agg_b, delta_a, delta_b):
 
 
 def load_raw(raw_dir):
-    """Load every *.csv under raw_dir except the cgroup sidecar files."""
+    """Load every *.csv under raw_dir except cgroup sidecars.
+
+    For head-only batches where raw_dir has no CSVs, fall back to loading
+    head-*-timeline.csv from the sibling stress/ directory.
+    """
     rows = []
     for path in sorted(glob.glob(os.path.join(raw_dir, "*.csv"))):
         if path.endswith(".cgroup.csv"):
             continue
+        with open(path, newline="") as handle:
+            for row in csv.DictReader(handle):
+                rows.append(row)
+    if rows:
+        return rows
+    stress_dir = os.path.join(os.path.dirname(os.path.normpath(raw_dir)), "stress")
+    for path in sorted(glob.glob(os.path.join(stress_dir, "head-*-timeline.csv"))):
         with open(path, newline="") as handle:
             for row in csv.DictReader(handle):
                 rows.append(row)
@@ -244,6 +264,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--raw-dir", required=True)
     parser.add_argument("--out-prefix", required=True)
+    parser.add_argument(
+        "--repeat-abs-floor-kb",
+        type=float,
+        default=0.0,
+        help="Treat repeat deltas <= this KiB floor as passing (for small-baseline components).",
+    )
     args = parser.parse_args(argv)
 
     rows = load_raw(args.raw_dir)
@@ -272,7 +298,11 @@ def main(argv=None):
         repeats = sorted(per_repeat)
         aggregates[arm] = per_repeat
         if len(repeats) == EXPECTED_REPEATS:
-            deltas = repeat_delta(per_repeat[repeats[0]], per_repeat[repeats[1]])
+            deltas = repeat_delta(
+                per_repeat[repeats[0]],
+                per_repeat[repeats[1]],
+                abs_floor_kb=args.repeat_abs_floor_kb,
+            )
         else:
             deltas = {}
         missing = _repeat_gate(arm, repeats)

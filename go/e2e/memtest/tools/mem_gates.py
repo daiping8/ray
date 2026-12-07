@@ -89,10 +89,18 @@ def check_cgroup(raw_dir):
     details = []
     ok = True
     low, high = CGROUP_BAND
+    cg_pairs = []
     for cg_path in sorted(glob.glob(os.path.join(raw_dir, "*.cgroup.csv"))):
         raw_path = cg_path[: -len(".cgroup.csv")] + ".csv"
-        if not os.path.exists(raw_path):
-            continue
+        if os.path.exists(raw_path):
+            cg_pairs.append((cg_path, raw_path))
+    if not cg_pairs:
+        stress_dir = os.path.join(os.path.dirname(os.path.normpath(raw_dir)), "stress")
+        for cg_path in sorted(glob.glob(os.path.join(stress_dir, "head-*.cgroup.csv"))):
+            raw_path = cg_path[: -len(".cgroup.csv")] + "-timeline.csv"
+            if os.path.exists(raw_path):
+                cg_pairs.append((cg_path, raw_path))
+    for cg_path, raw_path in cg_pairs:
         samples = sorted(
             (int(r["epoch_ms"]), int(r["mem_current_bytes"]))
             for r in _rows(cg_path)

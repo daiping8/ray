@@ -669,6 +669,64 @@ def check_auth_negative(host="127.0.0.1", port=DASHBOARD_PORT):
     return "PASS"
 
 
+def check_job_runtime_env_combo(host="127.0.0.1", port=DASHBOARD_PORT, timeout_s=60):
+    """Verify job submission propagates env_vars both alone and combined with working_dir.
+
+    Regression check for DEF-100-01 / DEF-A800-01: when runtime_env includes both
+    working_dir and env_vars, env_vars must still reach the job entrypoint process.
+    """
+    import tempfile
+    from ray.job_submission import JobStatus, JobSubmissionClient
+
+    print("\n===== go job_env =====")
+    client = JobSubmissionClient(f"http://{host}:{port}")
+
+    def _run_job(runtime_env, entrypoint):
+        job_id = client.submit_job(entrypoint=entrypoint, runtime_env=runtime_env)
+        deadline = time.monotonic() + timeout_s
+        status = None
+        while time.monotonic() < deadline:
+            status = client.get_job_status(job_id)
+            if status in (JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.STOPPED):
+                break
+            time.sleep(0.5)
+        logs = client.get_job_logs(job_id)
+        if status != JobStatus.SUCCEEDED:
+            raise AssertionError(
+                f"job {job_id} ended with status={status}, logs={logs[-400:]}"
+            )
+        return logs
+
+    # 1. Pure env_vars baseline.
+    pure_logs = _run_job(
+        {"env_vars": {"GO_E2E_JOB_PURE": "pure-ok"}},
+        "python3 -c \"import os; print('PURE=' + os.environ.get('GO_E2E_JOB_PURE', 'MISSING'))\"",
+    )
+    if "PURE=pure-ok" not in pure_logs:
+        raise AssertionError(f"pure env_vars missing in job logs: {pure_logs!r}")
+    print("[ok] job pure env_vars verified")
+
+    # 2. Combined working_dir + env_vars regression check.
+    with tempfile.TemporaryDirectory() as work_dir:
+        with open(
+            os.path.join(work_dir, "job_marker.txt"), "w", encoding="utf-8"
+        ) as fh:
+            fh.write("wd-ok")
+        combo_logs = _run_job(
+            {
+                "working_dir": work_dir,
+                "env_vars": {"GO_E2E_JOB_COMBO": "combo-ok"},
+            },
+            "python3 -c \"import os; print('WD=' + open('job_marker.txt').read() + ',ENV=' + os.environ.get('GO_E2E_JOB_COMBO', 'MISSING'))\"",
+        )
+    if "WD=wd-ok" not in combo_logs or "ENV=combo-ok" not in combo_logs:
+        raise AssertionError(
+            f"combined working_dir + env_vars failed in job logs: {combo_logs!r}"
+        )
+    print("[ok] job combined working_dir + env_vars verified")
+    return "PASS"
+
+
 def write_json_report(path, case_records, ray_address):
     """Write structured JSON results compatible with the report renderer."""
     out_dir = os.path.dirname(os.path.abspath(path))
@@ -789,6 +847,14 @@ def run(
                 "security_resilience",
                 lambda: check_auth_negative(host=dashboard_host, port=dashboard_port),
             )
+        if component == "job_env":
+            _record(
+                "job_env",
+                "system_component",
+                lambda: check_job_runtime_env_combo(
+                    host=dashboard_host, port=dashboard_port
+                ),
+            )
     finally:
         if json_report:
             write_json_report(json_report, records, ray_address)
@@ -802,7 +868,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--component",
-        choices=["all", "log_monitor", "dashboard", "system_api", "auth"],
+        choices=["all", "log_monitor", "dashboard", "system_api", "auth", "job_env"],
         default="all",
     )
     parser.add_argument(

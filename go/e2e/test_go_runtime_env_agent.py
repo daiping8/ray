@@ -35,6 +35,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import zipfile
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 RAY_PYTHON_PATH = os.path.join(REPO_ROOT, "python")
@@ -221,7 +222,43 @@ def verify_runtime_env_agent(ray_address="auto"):
                 return go_e2e_test_mod.VALUE
 
             assert ray.get(import_py_module.remote()) == "from-go-py-modules"
-            print("[ok] py_modules runtime_env verified")
+            print("[ok] py_modules (directory) runtime_env verified")
+
+        # 3b. Verify zip-packaged file:// py_modules URI (multi-node regression).
+        with tempfile.TemporaryDirectory() as zip_root:
+            zip_path = os.path.join(zip_root, "go_e2e_zip_mod.zip")
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr(
+                    "go_e2e_zip_mod/__init__.py",
+                    'VALUE = "from-go-py-modules-zip"\n',
+                )
+
+            @ray.remote(runtime_env={"py_modules": [f"file://{zip_path}"]})
+            def import_zip_module():
+                import go_e2e_zip_mod
+
+                return go_e2e_zip_mod.VALUE
+
+            assert ray.get(import_zip_module.remote()) == "from-go-py-modules-zip"
+            print("[ok] py_modules (file:// zip URI) runtime_env verified")
+
+        # 3c. Verify combined working_dir + env_vars task propagation.
+        with tempfile.TemporaryDirectory() as combo_dir:
+            with open(os.path.join(combo_dir, "combo.txt"), "w", encoding="utf-8") as f:
+                f.write("combo-wd")
+
+            @ray.remote(
+                runtime_env={
+                    "working_dir": combo_dir,
+                    "env_vars": {"GO_E2E_COMBO_ENV": "combo-env-ok"},
+                }
+            )
+            def check_combo():
+                with open("combo.txt", encoding="utf-8") as f:
+                    return f.read(), os.environ.get("GO_E2E_COMBO_ENV", "")
+
+            assert ray.get(check_combo.remote()) == ("combo-wd", "combo-env-ok")
+            print("[ok] combined working_dir + env_vars task runtime_env verified")
 
         # 4. Verify HTTP /get_runtime_envs_info endpoint responds.
         status, body = _http_post(

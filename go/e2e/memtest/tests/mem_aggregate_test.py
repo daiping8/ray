@@ -161,6 +161,45 @@ class TestMainGates(unittest.TestCase):
         finally:
             shutil.rmtree(raw)
 
+    def test_head_only_batch_falls_back_to_stress_timelines(self):
+        import os
+        import shutil
+        import tempfile
+
+        base = tempfile.mkdtemp()
+        try:
+            raw = os.path.join(base, "raw")
+            stress = os.path.join(base, "stress")
+            os.makedirs(raw)
+            os.makedirs(stress)
+            for arm in ("a", "b"):
+                for rep in ("1", "2"):
+                    p = os.path.join(stress, f"head-{arm}-{rep}-timeline.csv")
+                    with open(p, "w") as handle:
+                        handle.write("arm,repeat,category,phase,uss_kb,pss_kb,rss_kb\n")
+                        val = 20000 if arm == "a" else 10000
+                        handle.write(f"{arm},{rep},raylet,load,10000,11000,12000\n")
+                        handle.write(
+                            f"{arm},{rep},log_monitor,load,{val},{val},{val}\n"
+                        )
+            out = os.path.join(base, "agg")
+            code = main(["--raw-dir", raw, "--out-prefix", out])
+            self.assertEqual(code, 0)
+            self.assertTrue(os.path.exists(out + "-aggregate.csv"))
+        finally:
+            shutil.rmtree(base)
+
+    def test_repeat_abs_floor_kb_allows_small_baseline_drift(self):
+        agg1 = aggregate([_row("runtime_env_agent", "load", 10000)])
+        agg2 = aggregate([_row("runtime_env_agent", "load", 12000)])
+        self.assertGreater(
+            repeat_delta(agg1, agg2)[("runtime_env_agent", "load")], 0.10
+        )
+        self.assertEqual(
+            repeat_delta(agg1, agg2, abs_floor_kb=4096)[("runtime_env_agent", "load")],
+            0.0,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

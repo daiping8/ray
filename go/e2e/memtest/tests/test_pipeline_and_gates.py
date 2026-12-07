@@ -60,9 +60,10 @@ def _write_raw_tree(evidence_mem):
                 proc_path = os.path.join(raw, name)
                 cg_path = proc_path[: -len(".csv")] + ".cgroup.csv"
                 pss_sum = 0
-                with open(proc_path, "w", newline="") as pf, open(
-                    cg_path, "w", newline=""
-                ) as cf:
+                with (
+                    open(proc_path, "w", newline="") as pf,
+                    open(cg_path, "w", newline="") as cf,
+                ):
                     pw = csv.DictWriter(
                         pf,
                         fieldnames=[
@@ -313,3 +314,35 @@ class TestDriftGate:
                 w.writerow([1000 * i, "log_monitor", 12000])
         _name, ok, detail = mem_gates.check_drift(stress, 0.5)
         assert ok, detail
+
+
+def test_head_control_categories_and_cgroup_stress_fallback(tmp_path):
+    import mem_gates
+
+    raw = tmp_path / "raw"
+    stress = tmp_path / "stress"
+    raw.mkdir()
+    stress.mkdir()
+
+    agg = tmp_path / "agg-aggregate.csv"
+    agg.write_text(
+        "arm,repeat,category,phase,n,nulls,median,p95\n"
+        "a,1,dashboard_head,load,60,0,1000,1000\n"
+        "a,1,gcs_server,load,60,0,1000,1000\n"
+        "a,1,autoscaler_monitor,load,60,0,1000,1000\n"
+        "a,1,client_server,load,60,0,1000,1000\n"
+        "a,1,sampler,load,60,0,1000,1000\n",
+        encoding="utf-8",
+    )
+    name, ok, detail = mem_gates.check_categories(str(agg))
+    assert name == "categories" and ok, detail
+
+    (stress / "head-a-1-timeline.csv").write_text(
+        "epoch_ms,category,pss_kb\n1000,raylet,1000\n", encoding="utf-8"
+    )
+    (stress / "head-a-1.cgroup.csv").write_text(
+        f"epoch_ms,mem_current_bytes\n1000,{1000 * 1024}\n", encoding="utf-8"
+    )
+    cg_name, cg_ok, cg_detail = mem_gates.check_cgroup(str(raw))
+    assert cg_name == "cgroup_consistency" and cg_ok, cg_detail
+    assert "head-a-1.cgroup.csv" in cg_detail

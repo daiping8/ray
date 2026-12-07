@@ -154,3 +154,47 @@ def test_auth_negative_and_json_report(tmp_path, monkeypatch):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_check_job_runtime_env_combo_detects_missing_env(monkeypatch):
+    import sys as _sys
+    import types as _types
+
+    submitted = []
+
+    class _FakeStatus:
+        SUCCEEDED = "SUCCEEDED"
+        FAILED = "FAILED"
+        STOPPED = "STOPPED"
+
+    class _FakeClient:
+        def __init__(self, address):
+            self.address = address
+
+        def submit_job(self, entrypoint, runtime_env=None):
+            submitted.append(runtime_env or {})
+            return f"job-{len(submitted)}"
+
+        def get_job_status(self, job_id):
+            return _FakeStatus.SUCCEEDED
+
+        def get_job_logs(self, job_id):
+            idx = int(job_id.split("-")[1]) - 1
+            re = submitted[idx]
+            if "working_dir" in re:
+                # Simulate DEF-100-01: working_dir works, env_vars missing.
+                return "WD=wd-ok,ENV=MISSING"
+            return "PURE=pure-ok"
+
+    fake_mod = _types.ModuleType("ray.job_submission")
+    fake_mod.JobStatus = _FakeStatus
+    fake_mod.JobSubmissionClient = _FakeClient
+    monkeypatch.setitem(_sys.modules, "ray.job_submission", fake_mod)
+
+    import pytest
+
+    with pytest.raises(AssertionError, match="combined working_dir \\+ env_vars"):
+        syscomp.check_job_runtime_env_combo(host="127.0.0.1", port=8265)
+    assert len(submitted) == 2
+    assert "working_dir" not in submitted[0]
+    assert "working_dir" in submitted[1] and "env_vars" in submitted[1]
