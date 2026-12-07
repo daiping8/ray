@@ -135,6 +135,22 @@ func TestGetSupervisorRuntimeEnvNoSetVars(t *testing.T) {
 	assert.Equal(t, "0", envVarsWithRes[rayWorkerNiceness])
 }
 
+func TestGetSupervisorRuntimeEnvPreservesWorkingDirAndEnvVars(t *testing.T) {
+	userRuntimeEnv := map[string]interface{}{
+		"working_dir": "gcs://_ray_pkg_1234.zip",
+		"env_vars": map[string]interface{}{
+			"JOBENV": "v-job-b64",
+		},
+	}
+	envVars := buildSupervisorEnvVars(userRuntimeEnv, false)
+	assert.Equal(t, "v-job-b64", envVars["JOBENV"])
+	assert.Equal(t, "1", envVars[noSetCudaVisibleDevicesEnvVar])
+	assert.Equal(t, "1", envVars[noSetCNVisibleDevicesEnvVar])
+	assert.Equal(t, "1", envVars[noSetAscendRTVisibleDevicesEnvVar])
+	assert.Equal(t, "0", envVars[rayWorkerNiceness])
+	assert.Equal(t, "gcs://_ray_pkg_1234.zip", userRuntimeEnv["working_dir"])
+}
+
 // TestSubmitJobRuntimeEnvSerializationFailure routes the same failure through
 // submitJob: the job is recorded and immediately marked FAILED with the
 // supervisor-start error type, instead of running with a silently emptied

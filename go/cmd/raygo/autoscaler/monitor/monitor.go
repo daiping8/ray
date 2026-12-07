@@ -64,6 +64,9 @@ func init() {
 	MonitorCmd.Flags().String(constant.FlagsGcsAddress, "", "The address (ip:port) of GCS server (--gcs-address).")
 	// Autoscaling config flag (optional).
 	MonitorCmd.Flags().String(constant.FlagsAutoscalingConfig, "", "The path to the autoscaling config file (--autoscaling-config).")
+	// KubeRay cluster flags (optional).
+	MonitorCmd.Flags().String(constant.FlagsClusterName, "", "The KubeRay RayCluster name (--cluster-name).")
+	MonitorCmd.Flags().String(constant.FlagsClusterNamespace, "", "The KubeRay RayCluster namespace (--cluster-namespace).")
 
 	// Logging flags.
 	MonitorCmd.Flags().String(constant.FlagsLoggingLevel, common.LoggerLevel,

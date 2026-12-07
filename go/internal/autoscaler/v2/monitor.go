@@ -68,12 +68,9 @@ const (
 
 // CreateConfigReader creates the matching config reader for the given config.
 func CreateConfigReader(config *MonitorV2Config, gcsClient gcs.Client) (instance_manager.IConfigReader, error) {
-	// Which config reader to build depends on whether a config file is provided.
-	if config.AutoscalingConfig == "" {
-		// No config file: use the read-only node provider.
-		log.Log.V(1).Info("No autoscaling config provided: use read only node provider.")
-		return instance_manager.NewReadOnlyProviderConfigReader(gcsClient)
-	} else {
+	// Which config reader to build depends on whether a config file or KubeRay
+	// cluster is provided.
+	if config.AutoscalingConfig != "" {
 		// A config file is provided: use the file config reader.
 		log.Log.V(1).Info("Using autoscaling config file", "path", config.AutoscalingConfig)
 		autoscalingConfig, err := common.ExpandUser(config.AutoscalingConfig)
@@ -82,6 +79,15 @@ func CreateConfigReader(config *MonitorV2Config, gcsClient gcs.Client) (instance
 		}
 		return instance_manager.NewFileConfigReader(autoscalingConfig, true)
 	}
+	if config.ClusterName != "" {
+		log.Log.V(1).Info("Using KubeRay config reader",
+			"cluster_name", config.ClusterName,
+			"cluster_namespace", config.ClusterNamespace)
+		return instance_manager.NewKubeRayConfigReader(config.ClusterName, config.ClusterNamespace)
+	}
+	// No config file or KubeRay cluster: use the read-only node provider.
+	log.Log.V(1).Info("No autoscaling config provided: use read only node provider.")
+	return instance_manager.NewReadOnlyProviderConfigReader(gcsClient)
 }
 
 // RecordAutoscalerV2Usage sends a usage tag to GCS marking that the cluster is

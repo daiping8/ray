@@ -178,3 +178,10 @@ func TestKubeRayProviderIsRunningChecksContainerStatus(t *testing.T) {
 	assert.False(t, instances["pod-terminated-container"].IsRunning)
 	assert.False(t, instances["pod-no-statuses"].IsRunning)
 }
+
+func TestKubeRayProviderCustomCRDGroupAndVersion(t *testing.T) {
+	p := newKubeRayProviderWithClient("rc1", "zenap", "https://k8s.local", http.DefaultClient)
+	p.crdGroup = "daip.ray.io"
+	p.crdVersion = "v1alpha1"
+	assert.Equal(t, "/apis/daip.ray.io/v1alpha1/namespaces/zenap/rayclusters/rc1", p.rayClusterPath())
+}
