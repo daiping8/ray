@@ -19,6 +19,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -48,6 +49,28 @@ const (
 	gkeTPUTopologyLabel    = "cloud.google.com/gke-tpu-topology"
 	gkeTPUAcceleratorLabel = "cloud.google.com/gke-tpu-accelerator"
 )
+
+// ErrKubeRayPermissionDenied is returned when the Kubernetes API server rejects
+// RayCluster CR reads with 401 Unauthorized or 403 Forbidden (for example on
+// non-autoscaling clusters where KubeRay does not grant RBAC to the head pod).
+var ErrKubeRayPermissionDenied = errors.New("kuberay RayCluster CR access denied")
+
+type k8sHTTPStatusError struct {
+	StatusCode int
+	Path       string
+	Body       string
+}
+
+func (e *k8sHTTPStatusError) Error() string {
+	return fmt.Sprintf("k8s GET %s status %d: %s", e.Path, e.StatusCode, e.Body)
+}
+
+func (e *k8sHTTPStatusError) Unwrap() error {
+	if e.StatusCode == http.StatusUnauthorized || e.StatusCode == http.StatusForbidden {
+		return ErrKubeRayPermissionDenied
+	}
+	return nil
+}
 
 type rayClusterCR struct {
 	Metadata struct {
@@ -259,6 +282,9 @@ func (r *KubeRayConfigReader) fetchRayClusterWithRetries() (*rayClusterCR, error
 			return cr, nil
 		}
 		lastErr = err
+		if errors.Is(err, ErrKubeRayPermissionDenied) {
+			break
+		}
 		if attempt < maxRayClusterFetchTries {
 			log.Log.Error(err, "Failed to fetch RayCluster CR from K8s, retrying",
 				"attempt", attempt, "cluster", r.clusterName, "namespace", r.namespace)
@@ -290,7 +316,11 @@ func (r *KubeRayConfigReader) getRayCluster(ctx context.Context, path string) (*
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("k8s GET %s status %d: %s", path, resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, &k8sHTTPStatusError{
+			StatusCode: resp.StatusCode,
+			Path:       path,
+			Body:       strings.TrimSpace(string(body)),
+		}
 	}
 	var cr rayClusterCR
 	if err := json.Unmarshal(body, &cr); err != nil {

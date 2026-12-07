@@ -651,6 +651,7 @@ func TestMonitorKubeRayClusterFlags(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, "ray-100core-go", cfg.ClusterName)
 	assert.Equal(t, "zenap", cfg.ClusterNamespace)
+	assert.True(t, cfg.ClusterNameExplicit)
 
 	t.Setenv("RAY_CLUSTER_NAME", "env-cluster")
 	t.Setenv("RAY_CLUSTER_NAMESPACE", "env-ns")
@@ -661,4 +662,5 @@ func TestMonitorKubeRayClusterFlags(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, "env-cluster", cfgEnv.ClusterName)
 	assert.Equal(t, "env-ns", cfgEnv.ClusterNamespace)
+	assert.False(t, cfgEnv.ClusterNameExplicit)
 }

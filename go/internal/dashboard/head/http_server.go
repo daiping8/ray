@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/ray-project/ray/go/pkg/log"
 	"github.com/ray-project/ray/go/pkg/version"
 )
@@ -170,6 +171,9 @@ func NewHTTPServer(cfg *HeadConfig, mods []HeadModule, metrics *MetricsRegistry)
 	// would otherwise fall through to the "GET /" catch-all and hit
 	// indexHandler, which returns 404. aiohttp returns 405 with Allow: POST.
 	mux.HandleFunc("GET /report_events", methodNotAllowedHandler)
+	if metrics != nil && metrics.Registry != nil {
+		mux.Handle("GET /metrics", promhttp.HandlerFor(metrics.Registry, promhttp.HandlerOpts{}))
+	}
 
 	// Middleware chain (aligned with the Python order plus an access log
 	// mirroring the aiohttp access_log). The withMaxBodySize layer sits first

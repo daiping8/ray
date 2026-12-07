@@ -136,3 +136,18 @@ func TestParseK8sQuantityCeil(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(2*1024*1024*1024), v64)
 }
+
+func TestKubeRayConfigReader_ForbiddenNoRetry(t *testing.T) {
+	var attempts int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		http.Error(w, `{"kind":"Status","status":"Failure","reason":"Forbidden","code":403}`, http.StatusForbidden)
+	}))
+	defer srv.Close()
+
+	reader := newKubeRayConfigReaderWithClient("ray-head", "zenap", "ray.io", "v1", srv.URL, srv.Client())
+	err := reader.RefreshCachedAutoscalingConfig()
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrKubeRayPermissionDenied)
+	assert.Equal(t, 1, attempts)
+}

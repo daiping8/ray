@@ -1489,3 +1489,18 @@ func TestAutoscalerMonitorMetricsAuth(t *testing.T) {
 	srv.Handler.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusUnauthorized, rec.Code)
 }
+
+func TestCreateConfigReader_EnvClusterNameUsesReadOnly(t *testing.T) {
+	mockClient := &mockGcsClient{
+		addr:      "mock:1234",
+		clusterID: ids.NewClusterID(),
+	}
+	reader, err := CreateConfigReader(&MonitorV2Config{
+		GcsAddress:          "127.0.0.1:6379",
+		ClusterName:         "non-autoscaling-cluster",
+		ClusterNamespace:    "zenap",
+		ClusterNameExplicit: false,
+	}, mockClient)
+	assert.NoError(t, err)
+	assert.IsType(t, &instance_manager.ReadOnlyProviderConfigReader{}, reader)
+}

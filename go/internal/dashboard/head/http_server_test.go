@@ -1046,3 +1046,34 @@ func TestRuntimeInitRouteCoverageScaleSucceeds(t *testing.T) {
 		t.Fatal("inner handler not called for scale after successful init")
 	}
 }
+
+func TestHTTPServer_MetricsEndpoint(t *testing.T) {
+	cfg := &HeadConfig{
+		HTTPHost:      "127.0.0.1",
+		HTTPPort:      8265,
+		NodeIPAddress: "127.0.0.1",
+		SessionName:   "session_test",
+	}
+	reg := NewMetricsRegistry(cfg)
+	srv, err := NewHTTPServer(cfg, nil, reg)
+	if err != nil {
+		t.Fatalf("NewHTTPServer: %v", err)
+	}
+
+	// Trigger one request so request metrics are populated.
+	recAuth := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(recAuth, httptest.NewRequest(http.MethodGet, "/api/authentication_mode", nil))
+	if recAuth.Code != http.StatusOK {
+		t.Fatalf("GET /api/authentication_mode = %d, want 200", recAuth.Code)
+	}
+
+	rec := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /metrics = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "ray_dashboard_api_requests_count_requests_total") {
+		t.Fatalf("GET /metrics missing ray_dashboard_api_requests_count_requests_total in:\n%s", body)
+	}
+}

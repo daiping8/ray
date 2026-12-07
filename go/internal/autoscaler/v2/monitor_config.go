@@ -35,6 +35,10 @@ type MonitorV2Config struct {
 	// ClusterName is the KubeRay RayCluster name (optional).
 	ClusterName string
 
+	// ClusterNameExplicit records whether --cluster-name was explicitly passed
+	// on the command line (as opposed to falling back to RAY_CLUSTER_NAME).
+	ClusterNameExplicit bool
+
 	// ClusterNamespace is the KubeRay RayCluster namespace (optional).
 	ClusterNamespace string
 
@@ -197,6 +201,9 @@ func NewMonitorV2Config(cmd *cobra.Command) (*MonitorV2Config, error) {
 			return nil, fmt.Errorf("failed to get flag '%s': %w", constant.FlagsClusterName, err)
 		}
 		config.ClusterName = clusterName
+		if clusterName != "" {
+			config.ClusterNameExplicit = true
+		}
 	}
 	if config.ClusterName == "" {
 		config.ClusterName = os.Getenv("RAY_CLUSTER_NAME")

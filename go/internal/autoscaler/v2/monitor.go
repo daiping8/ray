@@ -79,11 +79,21 @@ func CreateConfigReader(config *MonitorV2Config, gcsClient gcs.Client) (instance
 		}
 		return instance_manager.NewFileConfigReader(autoscalingConfig, true)
 	}
-	if config.ClusterName != "" {
+	if config.ClusterName != "" && config.ClusterNameExplicit {
 		log.Log.V(1).Info("Using KubeRay config reader",
 			"cluster_name", config.ClusterName,
 			"cluster_namespace", config.ClusterNamespace)
-		return instance_manager.NewKubeRayConfigReader(config.ClusterName, config.ClusterNamespace)
+		reader, err := instance_manager.NewKubeRayConfigReader(config.ClusterName, config.ClusterNamespace)
+		if err == nil {
+			return reader, nil
+		}
+		if errors.Is(err, instance_manager.ErrKubeRayPermissionDenied) {
+			log.Log.Error(err, "KubeRay RayCluster CR access denied; falling back to read-only node provider",
+				"cluster_name", config.ClusterName,
+				"cluster_namespace", config.ClusterNamespace)
+			return instance_manager.NewReadOnlyProviderConfigReader(gcsClient)
+		}
+		return nil, err
 	}
 	// No config file or KubeRay cluster: use the read-only node provider.
 	log.Log.V(1).Info("No autoscaling config provided: use read only node provider.")
