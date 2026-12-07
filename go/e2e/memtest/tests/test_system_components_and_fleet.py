@@ -52,6 +52,15 @@ class _MockDashboardHandler(http.server.BaseHTTPRequestHandler):
                     b'"result":false}',
                 )
                 return
+        if self.path.startswith("/metrics"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4")
+            self.end_headers()
+            self.wfile.write(
+                b"# HELP ray_nodes_count Active nodes\n"
+                b'ray_nodes_count{state="alive"} 4\n'
+            )
+            return
         if self.path.startswith("/api/v0/nodes"):
             self._send_json(
                 200,
@@ -198,3 +207,30 @@ def test_check_job_runtime_env_combo_detects_missing_env(monkeypatch):
     assert len(submitted) == 2
     assert "working_dir" not in submitted[0]
     assert "working_dir" in submitted[1] and "env_vars" in submitted[1]
+
+
+def test_state_api_and_metrics_against_mock_server():
+    srv = _start_server(require_token=None)
+    try:
+        port = srv.server_address[1]
+        state_out = syscomp.check_state_api(host="127.0.0.1", port=port, limit=50)
+        assert "/api/v0/tasks?limit=50" in state_out
+        assert "/api/v0/objects?limit=50" in state_out
+        assert "/api/v0/jobs?limit=50" in state_out
+        metrics_out = syscomp.check_metrics_endpoint(host="127.0.0.1", port=port)
+        assert metrics_out["ray_samples"] == 1
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_edge_resilience_cli_help():
+    script = os.path.join(E2E_DIR, "test_edge_resilience.py")
+    proc = subprocess.run(
+        [sys.executable, script, "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "--ray-address" in proc.stdout

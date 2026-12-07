@@ -727,6 +727,54 @@ def check_job_runtime_env_combo(host="127.0.0.1", port=DASHBOARD_PORT, timeout_s
     return "PASS"
 
 
+def check_state_api(host="127.0.0.1", port=DASHBOARD_PORT, limit=100):
+    """Verify State API list endpoints accept limit pagination and return valid JSON."""
+    print("\n===== go state_api =====")
+    endpoints = (
+        f"/api/v0/nodes?limit={limit}",
+        f"/api/v0/actors?limit={limit}",
+        f"/api/v0/tasks?limit={limit}",
+        f"/api/v0/objects?limit={limit}",
+        f"/api/v0/jobs?limit={limit}",
+    )
+    summaries = {}
+    for path in endpoints:
+        status, body = http_get(path, host=host, port=port, timeout=15)
+        if status != 200:
+            raise AssertionError(f"GET {path} returned HTTP {status}: {body[:200]}")
+        try:
+            payload = json.loads(body)
+        except json.JSONDecodeError as exc:
+            raise AssertionError(f"GET {path} returned invalid JSON: {exc}") from exc
+        summaries[path] = (
+            list(payload.keys())
+            if isinstance(payload, dict)
+            else type(payload).__name__
+        )
+        print(f"[ok] GET {path} -> HTTP 200 (keys={summaries[path]})")
+    return summaries
+
+
+def check_metrics_endpoint(host="127.0.0.1", port=DASHBOARD_PORT):
+    """Verify /metrics returns valid Prometheus exposition lines with ray_ metrics."""
+    print("\n===== go metrics =====")
+    status, body = http_get("/metrics", host=host, port=port, timeout=15)
+    if status != 200:
+        raise AssertionError(f"GET /metrics returned HTTP {status}: {body[:200]}")
+    metric_lines = [
+        line.strip()
+        for line in body.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    ray_lines = [line for line in metric_lines if line.startswith("ray_")]
+    if not ray_lines:
+        raise AssertionError(
+            f"GET /metrics returned no ray_* samples (total lines={len(metric_lines)})"
+        )
+    print(f"[ok] GET /metrics -> {len(ray_lines)} ray_* samples")
+    return {"total_samples": len(metric_lines), "ray_samples": len(ray_lines)}
+
+
 def write_json_report(path, case_records, ray_address):
     """Write structured JSON results compatible with the report renderer."""
     out_dir = os.path.dirname(os.path.abspath(path))
@@ -855,6 +903,20 @@ def run(
                     host=dashboard_host, port=dashboard_port
                 ),
             )
+        if component == "state_api":
+            _record(
+                "state_api",
+                "system_component",
+                lambda: check_state_api(host=dashboard_host, port=dashboard_port),
+            )
+        if component == "metrics":
+            _record(
+                "metrics",
+                "system_component",
+                lambda: check_metrics_endpoint(
+                    host=dashboard_host, port=dashboard_port
+                ),
+            )
     finally:
         if json_report:
             write_json_report(json_report, records, ray_address)
@@ -868,7 +930,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--component",
-        choices=["all", "log_monitor", "dashboard", "system_api", "auth", "job_env"],
+        choices=[
+            "all",
+            "log_monitor",
+            "dashboard",
+            "system_api",
+            "auth",
+            "job_env",
+            "state_api",
+            "metrics",
+        ],
         default="all",
     )
     parser.add_argument(
