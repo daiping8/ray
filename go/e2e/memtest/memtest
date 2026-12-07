@@ -5,6 +5,7 @@
 #   precheck         verify cluster reachability, topology, and raylet presence
 #   collect-worker   one implementation/repeat of the worker-node benchmark
 #   collect-head     one implementation/repeat of the head/timeline benchmark
+#   watch            live cluster memory/health watch with fail-fast alerts
 #   aggregate        fold raw samples into summaries and timeline data
 #   gates            run the worker and head validity gates
 #   compare          compare this batch against an earlier batch
@@ -43,9 +44,13 @@
 #   --pod-label L (memtest-arm) --pod-python PATH (/opt/python/bin/python3)
 #   --crd-group G         RayCluster CRD group, collect-worker        (default: ray.io)
 #   --dry-run              print the command sequence, touch nothing
+#   --fail-fast            exit 3 immediately when a critical anomaly occurs (watch)
+#   --watch-duration S (0) --cgroup-warn-pct N (80) --cgroup-crit-pct N (92)
+#   --slope-window N (12) --slope-warn-kb-min N (2048) --slope-crit-kb-min N (10240)
+#   --min-growth-kb N (20480) --cat-rss-crit-mb SPEC
 #
 # Exit codes: 0 pass, 1 gate or collection failure, 2 usage or environment
-# error. Every run prints its effective parameters; collection phases write
+# error, 3 live anomaly fail-fast abort. Every run prints its effective parameters; collection phases write
 # per-run parameter files that the archive phase folds into provenance.
 set -u
 
@@ -55,7 +60,7 @@ usage_exit() { sed -n '/^# Phases:/,/^# Exit codes:/p' "$0" | sed 's/^# \{0,1\}/
 SUB="${1:-}"
 [ $# -gt 0 ] && shift
 case "$SUB" in
-  precheck|collect-worker|collect-head|aggregate|gates|compare|figures|report-table|report|archive) ;;
+  precheck|collect-worker|collect-head|watch|aggregate|gates|compare|figures|report-table|report|archive) ;;
   -h|--help|"") usage_exit ;;
   *) echo "unknown phase: $SUB" >&2; usage_exit ;;
 esac
@@ -111,6 +116,15 @@ while [ $# -gt 0 ]; do
     --output) OUTPUT="$2"; flag --output; shift 2 ;;
     --subject) SUBJECT="$2"; flag --subject; shift 2 ;;
     --commit) COMMIT_ID="$2"; flag --commit; shift 2 ;;
+    --fail-fast) FAIL_FAST=1; flag --fail-fast; shift ;;
+    --watch-duration) WATCH_DURATION="$2"; flag --watch-duration; shift 2 ;;
+    --cgroup-warn-pct) CGROUP_WARN_PCT="$2"; flag --cgroup-warn-pct; shift 2 ;;
+    --cgroup-crit-pct) CGROUP_CRIT_PCT="$2"; flag --cgroup-crit-pct; shift 2 ;;
+    --slope-window) SLOPE_WINDOW="$2"; flag --slope-window; shift 2 ;;
+    --slope-warn-kb-min) SLOPE_WARN_KB_MIN="$2"; flag --slope-warn-kb-min; shift 2 ;;
+    --slope-crit-kb-min) SLOPE_CRIT_KB_MIN="$2"; flag --slope-crit-kb-min; shift 2 ;;
+    --min-growth-kb) MIN_GROWTH_KB="$2"; flag --min-growth-kb; shift 2 ;;
+    --cat-rss-crit-mb) CAT_RSS_CRIT_MB="$2"; flag --cat-rss-crit-mb; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     *) echo "unknown flag: $1" >&2; usage_exit ;;
   esac
@@ -124,6 +138,9 @@ done
 : "${POST_DELAY:=30}" "${CN_PY:=memtest-py}" "${CN_GO:=memtest-go}"
 : "${POD_LABEL:=memtest-arm}" "${POD_PYTHON:=/opt/python/bin/python3}" "${CRD_GROUP:=ray.io}"
 : "${TARGET:=head}" "${PROFILES:=1}" "${PROBE:=0}" "${REQUIRE_HEAD:=0}"
+: "${FAIL_FAST:=0}" "${WATCH_DURATION:=0}" "${CGROUP_WARN_PCT:=80}" "${CGROUP_CRIT_PCT:=92}"
+: "${SLOPE_WINDOW:=12}" "${SLOPE_WARN_KB_MIN:=2048}" "${SLOPE_CRIT_KB_MIN:=10240}"
+: "${MIN_GROWTH_KB:=20480}" "${CAT_RSS_CRIT_MB:=}"
 IMPL="${IMPL:-}"; REPEAT="${REPEAT:-}"; HEAD_NODE="${HEAD_NODE:-}"
 TAGS="${TAGS:-}"; AGAINST="${AGAINST:-}"; KC_SERVER="${KC_SERVER:-}"
 CONTAINER_LIMIT="${CONTAINER_LIMIT:-}"
@@ -137,6 +154,8 @@ case "$SUB" in
     allowed_flags="--batch --outdir --kubeconfig --namespace --cr-py --cr-go --kubectl-server --impl --repeat --num-tasks --load-seconds --load-iterations --startup-window --steady-window --post-delay --sample-interval --sample-duration --cluster-name-py --cluster-name-go --pod-label --pod-python --crd-group --dry-run" ;;
   collect-head)
     allowed_flags="--batch --outdir --kubeconfig --namespace --cr-py --cr-go --kubectl-server --impl --repeat --target --profiles --probe --idle-lead --load-duration --timeline-total --load-tasks --calc-cpus --settle-age --sample-interval --cluster-name-py --cluster-name-go --pod-label --pod-python --dry-run" ;;
+  watch)
+    allowed_flags="--batch --outdir --kubeconfig --namespace --kubectl-server --pod-label --pod-python --sample-interval --watch-duration --fail-fast --cgroup-warn-pct --cgroup-crit-pct --container-limit-bytes --slope-window --slope-warn-kb-min --slope-crit-kb-min --min-growth-kb --cat-rss-crit-mb --dry-run" ;;
   aggregate)
     allowed_flags="--batch --outdir --dry-run" ;;
   gates)
@@ -170,6 +189,12 @@ for req in "BATCH:--batch" "OUTDIR:--outdir"; do
 done
 if [ "$needs_cluster" -eq 1 ]; then
   for req in "KUBECONFIG_SET:--kubeconfig" "NS:--namespace" "CR_PY:--cr-py" "CR_GO:--cr-go"; do
+    var="${req%%:*}"; flag_name="${req##*:}"
+    eval "val=\${$var:-}"
+    [ -n "$val" ] || { echo "missing required flag: $flag_name" >&2; exit 2; }
+  done
+elif [ "$SUB" = "watch" ]; then
+  for req in "KUBECONFIG_SET:--kubeconfig" "NS:--namespace"; do
     var="${req%%:*}"; flag_name="${req##*:}"
     eval "val=\${$var:-}"
     [ -n "$val" ] || { echo "missing required flag: $flag_name" >&2; exit 2; }
@@ -304,6 +329,27 @@ case "$SUB" in
       "${CLUSTER_FLAGS[@]}" --outdir "$EVID/mem/stress" \
       "${HEAD_FLAGS[@]}" \
       "${DRY_FLAG[@]}"
+    ;;
+
+  watch)
+    effective_params | sed 's/^/effective: /'
+    WATCH_ARGS=(--kubeconfig "$KUBECONFIG_SET" --namespace "$NS"
+                --pod-label "$POD_LABEL" --pod-python "$POD_PYTHON"
+                --outdir "$EVID/watch" --interval "$SAMPLE_INTERVAL"
+                --duration "$WATCH_DURATION"
+                --cgroup-warn-pct "$CGROUP_WARN_PCT"
+                --cgroup-crit-pct "$CGROUP_CRIT_PCT"
+                --slope-window "$SLOPE_WINDOW"
+                --slope-warn-kb-min "$SLOPE_WARN_KB_MIN"
+                --slope-crit-kb-min "$SLOPE_CRIT_KB_MIN"
+                --min-growth-kb "$MIN_GROWTH_KB")
+    [ -n "$KC_SERVER" ] && WATCH_ARGS+=(--kubectl-server "$KC_SERVER")
+    [ -n "$CONTAINER_LIMIT" ] && WATCH_ARGS+=(--container-limit-bytes "$CONTAINER_LIMIT")
+    [ -n "$CAT_RSS_CRIT_MB" ] && WATCH_ARGS+=(--cat-rss-crit-mb "$CAT_RSS_CRIT_MB")
+    [ "$FAIL_FAST" -eq 1 ] && WATCH_ARGS+=(--fail-fast)
+    [ "$DRY_RUN" -eq 1 ] && WATCH_ARGS+=(--dry-run)
+    PY "$DIR/tools/mem_watch.py" "${WATCH_ARGS[@]}"
+    exit $?
     ;;
 
   aggregate)

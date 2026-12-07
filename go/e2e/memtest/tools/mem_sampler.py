@@ -5,7 +5,9 @@ Reads /proc only; pure standard library so it can run inside the image.
 """
 
 import argparse
+import collections
 import csv
+import json
 import os
 import re
 import sys
@@ -99,6 +101,23 @@ V1_STAT_FIELDS = {
     "total_slab": "mem_slab_bytes",
 }
 
+# Sentinel above which cgroup v1 memory.limit_in_bytes means "unlimited".
+_UNLIMITED_BYTES_FLOOR = 1 << 60
+
+
+def _parse_kv_int(path, key_name):
+    text = _read_text(path)
+    if text is None:
+        return None
+    for line in text.splitlines():
+        k, _, v = line.partition(" ")
+        if k.strip() == key_name:
+            try:
+                return int(v.strip())
+            except ValueError:
+                return None
+    return None
+
 
 def _parse_stat(path, mapping):
     text = _read_text(path)
@@ -140,6 +159,12 @@ def read_cgroup(cgroup_root="/sys/fs/cgroup"):
         peak = _read_int(os.path.join(cgroup_root, "memory.peak"))
         if peak is not None:
             out["mem_peak_bytes"] = peak
+        limit = _read_int(os.path.join(cgroup_root, "memory.max"))
+        if limit is not None and 0 < limit < _UNLIMITED_BYTES_FLOOR:
+            out["mem_limit_bytes"] = limit
+        oom_kill = _parse_kv_int(os.path.join(cgroup_root, "memory.events"), "oom_kill")
+        if oom_kill is not None:
+            out["oom_kill"] = oom_kill
         out.update(
             _parse_stat(os.path.join(cgroup_root, "memory.stat"), V2_STAT_FIELDS)
         )
@@ -153,6 +178,12 @@ def read_cgroup(cgroup_root="/sys/fs/cgroup"):
     peak = _read_int(os.path.join(v1, "memory.max_usage_in_bytes"))
     if peak is not None:
         out["mem_peak_bytes"] = peak
+    limit = _read_int(os.path.join(v1, "memory.limit_in_bytes"))
+    if limit is not None and 0 < limit < _UNLIMITED_BYTES_FLOOR:
+        out["mem_limit_bytes"] = limit
+    oom_kill = _parse_kv_int(os.path.join(v1, "memory.oom_control"), "oom_kill")
+    if oom_kill is not None:
+        out["oom_kill"] = oom_kill
     out.update(_parse_stat(os.path.join(v1, "memory.stat"), V1_STAT_FIELDS))
     kernel = _read_int(os.path.join(v1, "memory.kmem.usage_in_bytes"))
     if kernel is not None:
@@ -377,12 +408,253 @@ CGROUP_COLUMNS = [
     "node",
     "mem_current_bytes",
     "mem_peak_bytes",
+    "mem_limit_bytes",
+    "oom_kill",
     "mem_anon_bytes",
     "mem_file_bytes",
     "mem_kernel_bytes",
     "mem_slab_bytes",
     "cpu_usage_ns",
 ]
+
+CONTROL_PLANE_CATEGORIES = frozenset(
+    {
+        "raylet",
+        "gcs_server",
+        "dashboard_head",
+        "dashboard_agent",
+        "runtime_env_agent",
+        "log_monitor",
+        "autoscaler_monitor",
+        "client_server",
+        "ray_start",
+    }
+)
+
+LIVE_ANOMALY_EXIT_CODE = 3
+
+
+class WatchConfig(object):
+    """Thresholds for live anomaly detection during sampling."""
+
+    def __init__(
+        self,
+        watch_jsonl=None,
+        fail_fast=False,
+        cgroup_warn_pct=80.0,
+        cgroup_crit_pct=92.0,
+        container_limit_bytes=None,
+        slope_window=12,
+        slope_warn_kb_min=2048.0,
+        slope_crit_kb_min=10240.0,
+        min_growth_kb=20480.0,
+        cat_rss_crit_mb=None,
+        watch_control_exit=True,
+    ):
+        self.watch_jsonl = watch_jsonl
+        self.fail_fast = fail_fast
+        self.cgroup_warn_pct = cgroup_warn_pct
+        self.cgroup_crit_pct = cgroup_crit_pct
+        self.container_limit_bytes = container_limit_bytes
+        self.slope_window = max(2, int(slope_window))
+        self.slope_warn_kb_min = slope_warn_kb_min
+        self.slope_crit_kb_min = slope_crit_kb_min
+        self.min_growth_kb = min_growth_kb
+        self.cat_rss_crit_mb = dict(cat_rss_crit_mb or {})
+        self.watch_control_exit = watch_control_exit
+
+
+def parse_cat_limits(spec):
+    """Parse 'cat1=512,cat2=2048' into {cat: float_mb}."""
+    out = {}
+    if not spec:
+        return out
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            raise ValueError("invalid cat limit %r: expected cat=MB" % part)
+        cat, val = part.split("=", 1)
+        out[cat.strip()] = float(val.strip())
+    return out
+
+
+def _linear_slope_kb_per_min(points):
+    """Ordinary least-squares slope in kB/min for [(epoch_ms, kb), ...]."""
+    n = len(points)
+    if n < 2:
+        return 0.0
+    t0 = points[0][0]
+    xs = [(t - t0) / 60000.0 for t, _ in points]
+    ys = [float(y) for _, y in points]
+    mean_x = sum(xs) / n
+    mean_y = sum(ys) / n
+    denom = sum((x - mean_x) ** 2 for x in xs)
+    if denom <= 0.0:
+        return 0.0
+    numer = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys))
+    return numer / denom
+
+
+class LiveWatcher(object):
+    """Stateful sliding-window anomaly detector for live memory/process streams."""
+
+    def __init__(self, config):
+        self.cfg = config
+        self._series = collections.defaultdict(
+            lambda: collections.deque(maxlen=self.cfg.slope_window)
+        )
+        self._prev_control_pids = {}
+        self._baseline_oom_kill = None
+        self._emitted_states = {}
+
+    def _emit_once_per_severity(self, key, severity):
+        prev = self._emitted_states.get(key)
+        rank = {"warning": 1, "critical": 2}
+        if prev is not None and rank.get(prev, 0) >= rank.get(severity, 0):
+            return False
+        self._emitted_states[key] = severity
+        return True
+
+    def observe(self, rows, pod=""):
+        """Inspect one sample batch and return a list of anomaly dicts."""
+        alerts = []
+        cg_row = None
+        proc_rows = []
+        for row in rows:
+            if row.get("category") == "__cgroup__":
+                cg_row = row
+            else:
+                proc_rows.append(row)
+
+        ts_iso = (cg_row or (proc_rows[0] if proc_rows else {})).get("ts_iso", "")
+        epoch_ms = (cg_row or (proc_rows[0] if proc_rows else {})).get("epoch_ms", None)
+
+        def add_alert(severity, kind, category, message, **metrics):
+            rec = {
+                "ts_iso": ts_iso,
+                "epoch_ms": epoch_ms,
+                "pod": pod or (cg_row or {}).get("pod", ""),
+                "severity": severity,
+                "kind": kind,
+                "category": category,
+                "message": message,
+            }
+            rec.update(metrics)
+            alerts.append(rec)
+
+        # 1. Cgroup OOM & high-water checks
+        if cg_row is not None:
+            oom_kill = cg_row.get("oom_kill")
+            if oom_kill is not None:
+                if self._baseline_oom_kill is None:
+                    self._baseline_oom_kill = oom_kill
+                if oom_kill > self._baseline_oom_kill or (
+                    self._baseline_oom_kill == oom_kill and oom_kill > 0
+                ):
+                    if self._emit_once_per_severity(("oom", pod), "critical"):
+                        add_alert(
+                            "critical",
+                            "cgroup_oom",
+                            "__cgroup__",
+                            "container oom_kill=%d (baseline=%d)"
+                            % (oom_kill, self._baseline_oom_kill),
+                            oom_kill=oom_kill,
+                        )
+                    self._baseline_oom_kill = oom_kill
+
+            cur = cg_row.get("mem_current_bytes")
+            limit = self.cfg.container_limit_bytes or cg_row.get("mem_limit_bytes")
+            if cur is not None and limit and limit > 0:
+                pct = 100.0 * cur / float(limit)
+                sev = None
+                if pct >= self.cfg.cgroup_crit_pct:
+                    sev = "critical"
+                elif pct >= self.cfg.cgroup_warn_pct:
+                    sev = "warning"
+                if sev and self._emit_once_per_severity(("cg_pct", pod), sev):
+                    add_alert(
+                        sev,
+                        "cgroup_high_water",
+                        "__cgroup__",
+                        "cgroup memory %.1f%% (%d / %d bytes)" % (pct, cur, limit),
+                        mem_pct=round(pct, 2),
+                        mem_current_bytes=cur,
+                        mem_limit_bytes=limit,
+                    )
+
+            if cur is not None and epoch_ms is not None:
+                self._series["__cgroup__"].append((epoch_ms, cur / 1024.0))
+
+        # 2. Per-category RSS aggregation & ceiling checks
+        cat_rss_kb = collections.defaultdict(float)
+        cur_control_pids = {}
+        for row in proc_rows:
+            cat = row.get("category", "other")
+            rss = row.get("rss_kb")
+            if rss is not None and cat != "sampler":
+                cat_rss_kb[cat] += float(rss)
+            if self.cfg.watch_control_exit and cat in CONTROL_PLANE_CATEGORIES:
+                pid = row.get("pid")
+                if pid is not None:
+                    cur_control_pids[pid] = cat
+
+        for pid, cat in sorted(self._prev_control_pids.items()):
+            if pid not in cur_control_pids:
+                add_alert(
+                    "critical",
+                    "control_process_exit",
+                    cat,
+                    "control-plane pid %d (%s) disappeared" % (pid, cat),
+                    pid=pid,
+                )
+        self._prev_control_pids = cur_control_pids
+
+        for cat, rss_kb in sorted(cat_rss_kb.items()):
+            if epoch_ms is not None:
+                self._series[cat].append((epoch_ms, rss_kb))
+            limit_mb = self.cfg.cat_rss_crit_mb.get(
+                cat, self.cfg.cat_rss_crit_mb.get("*")
+            )
+            if limit_mb is not None and (rss_kb / 1024.0) >= limit_mb:
+                if self._emit_once_per_severity(("cat_rss", pod, cat), "critical"):
+                    add_alert(
+                        "critical",
+                        "cat_rss_exceeded",
+                        cat,
+                        "category %s RSS %.1f MB >= %.1f MB"
+                        % (cat, rss_kb / 1024.0, limit_mb),
+                        rss_mb=round(rss_kb / 1024.0, 2),
+                        limit_mb=limit_mb,
+                    )
+
+        # 3. Sliding-window slope checks (both __cgroup__ and per-category)
+        for series_name, pts in sorted(self._series.items()):
+            if len(pts) < self.cfg.slope_window:
+                continue
+            net_growth_kb = pts[-1][1] - pts[0][1]
+            if net_growth_kb < self.cfg.min_growth_kb:
+                continue
+            slope = _linear_slope_kb_per_min(list(pts))
+            sev = None
+            if slope >= self.cfg.slope_crit_kb_min:
+                sev = "critical"
+            elif slope >= self.cfg.slope_warn_kb_min:
+                sev = "warning"
+            if sev and self._emit_once_per_severity(("slope", pod, series_name), sev):
+                add_alert(
+                    sev,
+                    "memory_slope",
+                    series_name,
+                    "%s memory rising %.1f kB/min (+%.1f MB over %d samples)"
+                    % (series_name, slope, net_growth_kb / 1024.0, len(pts)),
+                    slope_kb_min=round(slope, 2),
+                    net_growth_kb=round(net_growth_kb, 1),
+                    window=len(pts),
+                )
+
+        return alerts
 
 
 class Context(object):
@@ -399,6 +671,7 @@ class Context(object):
         interval=1.0,
         duration=60.0,
         out_path="out.csv",
+        watch_config=None,
     ):
         self.arm = arm
         self.repeat = repeat
@@ -411,6 +684,7 @@ class Context(object):
         self.interval = interval
         self.duration = duration
         self.out_path = out_path
+        self.watch_config = watch_config
 
 
 def _read_link(path):
@@ -568,6 +842,11 @@ def run(ctx):
         sys.stderr.write("invalid interval/duration\n")
         return 2
     proc_file, proc_writer, cg_file, cg_writer = _open_writers(ctx.out_path)
+    watch_cfg = ctx.watch_config
+    watcher = LiveWatcher(watch_cfg) if watch_cfg is not None else None
+    watch_file = None
+    if watch_cfg is not None and watch_cfg.watch_jsonl:
+        watch_file = open(watch_cfg.watch_jsonl, "a")
     seen_pids = set()
     prev_cpu = {}
     try:
@@ -591,6 +870,27 @@ def run(ctx):
             seen_pids = current
             proc_file.flush()
             cg_file.flush()
+            if watcher is not None:
+                alerts = watcher.observe(rows, pod=ctx.pod)
+                has_critical = False
+                for alert in alerts:
+                    sys.stderr.write(
+                        "[ALERT][%s][%s] %s: %s\n"
+                        % (
+                            alert["severity"].upper(),
+                            alert["pod"] or "local",
+                            alert["kind"],
+                            alert["message"],
+                        )
+                    )
+                    sys.stderr.flush()
+                    if watch_file is not None:
+                        watch_file.write(json.dumps(alert, ensure_ascii=False) + "\n")
+                        watch_file.flush()
+                    if alert["severity"] == "critical":
+                        has_critical = True
+                if has_critical and watch_cfg.fail_fast:
+                    return LIVE_ANOMALY_EXIT_CODE
             count += 1
             if count * ctx.interval >= ctx.duration:
                 break
@@ -602,6 +902,8 @@ def run(ctx):
     finally:
         proc_file.close()
         cg_file.close()
+        if watch_file is not None:
+            watch_file.close()
 
 
 # Phase vocabulary: the analysis keys on the phase family (startup / steady /
@@ -630,7 +932,33 @@ def main(argv=None):
     parser.add_argument("--duration", type=float, default=60.0)
     parser.add_argument("--proc-root", default="/proc")
     parser.add_argument("--cgroup-root", default="/sys/fs/cgroup")
+    parser.add_argument("--watch-jsonl", default="")
+    parser.add_argument("--fail-fast", action="store_true")
+    parser.add_argument("--cgroup-warn-pct", type=float, default=80.0)
+    parser.add_argument("--cgroup-crit-pct", type=float, default=92.0)
+    parser.add_argument("--container-limit-bytes", type=int, default=0)
+    parser.add_argument("--slope-window", type=int, default=12)
+    parser.add_argument("--slope-warn-kb-min", type=float, default=2048.0)
+    parser.add_argument("--slope-crit-kb-min", type=float, default=10240.0)
+    parser.add_argument("--min-growth-kb", type=float, default=20480.0)
+    parser.add_argument("--cat-rss-crit-mb", default="")
+    parser.add_argument("--no-watch-control-exit", action="store_true")
     args = parser.parse_args(argv)
+    watch_cfg = None
+    if args.watch_jsonl or args.fail_fast:
+        watch_cfg = WatchConfig(
+            watch_jsonl=args.watch_jsonl or None,
+            fail_fast=args.fail_fast,
+            cgroup_warn_pct=args.cgroup_warn_pct,
+            cgroup_crit_pct=args.cgroup_crit_pct,
+            container_limit_bytes=args.container_limit_bytes or None,
+            slope_window=args.slope_window,
+            slope_warn_kb_min=args.slope_warn_kb_min,
+            slope_crit_kb_min=args.slope_crit_kb_min,
+            min_growth_kb=args.min_growth_kb,
+            cat_rss_crit_mb=parse_cat_limits(args.cat_rss_crit_mb),
+            watch_control_exit=not args.no_watch_control_exit,
+        )
     ctx = Context(
         arm=args.arm,
         repeat=args.repeat,
@@ -643,6 +971,7 @@ def main(argv=None):
         interval=args.interval,
         duration=args.duration,
         out_path=args.out,
+        watch_config=watch_cfg,
     )
     return run(ctx)
 
