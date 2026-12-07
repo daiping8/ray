@@ -107,7 +107,28 @@ def run_kuberay_autoscaler(
         cluster_name, cluster_namespace
     )
 
-    if is_autoscaler_v2(fetch_from_server=True, gcs_client=gcs_client):
+    if ray_constants.ENABLE_GO_AUTOSCALER_MONITOR:
+        from ray._private.services import RAYGO_EXECUTABLE
+
+        command = [
+            RAYGO_EXECUTABLE,
+            ray_constants.RAYGO_AVAILABLE_COMMAND_MONITOR,
+            f"--gcs-address={gcs_client.address}",
+            f"--logs-dir={log_dir}",
+            f"--monitor-ip={monitor_ip}",
+            f"--cluster-name={cluster_name}",
+            f"--cluster-namespace={cluster_namespace}",
+            "--logging-filename=monitor.log",
+            f"--logging-rotate-bytes={LOGGING_ROTATE_BYTES}",
+            f"--logging-rotate-backup-count={LOGGING_ROTATE_BACKUP_COUNT}",
+        ]
+        logger.info("Starting Go KubeRay autoscaler: %s", " ".join(command))
+        result = subprocess.run(command, check=False)
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"Go KubeRay autoscaler exited with code {result.returncode}"
+            )
+    elif is_autoscaler_v2(fetch_from_server=True, gcs_client=gcs_client):
         from ray.autoscaler.v2.monitor import AutoscalerMonitor as MonitorV2
 
         MonitorV2(

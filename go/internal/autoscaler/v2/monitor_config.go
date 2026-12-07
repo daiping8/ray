@@ -16,6 +16,7 @@ package v2
 
 import (
 	"fmt"
+	"os"
 
 	"github.com/ray-project/ray/go/internal/autoscaler/v2/constant"
 	"github.com/ray-project/ray/go/internal/common"
@@ -30,6 +31,12 @@ type MonitorV2Config struct {
 
 	// AutoscalingConfig is the autoscaling config file path (optional).
 	AutoscalingConfig string
+
+	// ClusterName is the KubeRay RayCluster name (optional).
+	ClusterName string
+
+	// ClusterNamespace is the KubeRay RayCluster namespace (optional).
+	ClusterNamespace string
 
 	// LoggingLevel is the log level (optional, default "info").
 	LoggingLevel string
@@ -181,6 +188,30 @@ func NewMonitorV2Config(cmd *cobra.Command) (*MonitorV2Config, error) {
 		return nil, fmt.Errorf("failed to get flag '%s': %w", constant.FlagsStderrFilepath, err)
 	}
 	config.StderrFilepath = stderrFilepath
+
+	// Parse optional KubeRay cluster name/namespace flags, falling back to
+	// standard KubeRay environment variables.
+	if cmd.Flags().Lookup(constant.FlagsClusterName) != nil {
+		clusterName, err := cmd.Flags().GetString(constant.FlagsClusterName)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get flag '%s': %w", constant.FlagsClusterName, err)
+		}
+		config.ClusterName = clusterName
+	}
+	if config.ClusterName == "" {
+		config.ClusterName = os.Getenv("RAY_CLUSTER_NAME")
+	}
+
+	if cmd.Flags().Lookup(constant.FlagsClusterNamespace) != nil {
+		clusterNamespace, err := cmd.Flags().GetString(constant.FlagsClusterNamespace)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get flag '%s': %w", constant.FlagsClusterNamespace, err)
+		}
+		config.ClusterNamespace = clusterNamespace
+	}
+	if config.ClusterNamespace == "" {
+		config.ClusterNamespace = os.Getenv("RAY_CLUSTER_NAMESPACE")
+	}
 
 	return config, nil
 }

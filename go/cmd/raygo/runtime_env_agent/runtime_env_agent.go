@@ -250,8 +250,13 @@ func runRuntimeEnvAgent(ctx context.Context) error {
 	server := agent.NewHTTPServer(addr, agentService)
 	if sessionDir != "" && nodeID != "" {
 		portFileName := fmt.Sprintf("runtime_env_agent_port_%s", nodeID)
+		portFile := filepath.Join(sessionDir, portFileName)
+		defer func() {
+			if err := os.Remove(portFile); err != nil && !os.IsNotExist(err) {
+				log.Log.V(1).Info("Failed to remove runtime env agent port file", "file", portFile, "error", err)
+			}
+		}()
 		server.OnBound = func(port int) {
-			portFile := filepath.Join(sessionDir, portFileName)
 			if err := persistPortAtomic(sessionDir, portFileName, port); err != nil {
 				log.Log.Error(err, "Failed to persist runtime env agent port", "file", portFile)
 				return

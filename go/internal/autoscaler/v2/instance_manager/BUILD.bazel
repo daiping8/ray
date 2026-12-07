@@ -21,6 +21,7 @@ go_library(
         "config.go",
         "instance_manager.go",
         "instance_storage.go",
+        "kuberay_config_reader.go",
         "storage.go",
     ],
     importpath = "github.com/ray-project/ray/go/internal/autoscaler/v2/instance_manager",
@@ -81,6 +82,7 @@ go_test(
         "//go/proto",
         "@com_github_mohae_deepcopy//:deepcopy",
         "@com_github_stretchr_testify//assert",
+        "@com_github_stretchr_testify//require",
     ],
 )
 
@@ -91,6 +93,7 @@ go_test(
         "config_test.go",
         "instance_manager_test.go",
         "instance_storage_test.go",
+        "kuberay_config_reader_test.go",
         "storage_test.go",
     ],
     embed = [":instance_manager"],
@@ -101,5 +104,6 @@ go_test(
         "//go/proto",
         "@com_github_mohae_deepcopy//:deepcopy",
         "@com_github_stretchr_testify//assert",
+        "@com_github_stretchr_testify//require",
     ],
 )

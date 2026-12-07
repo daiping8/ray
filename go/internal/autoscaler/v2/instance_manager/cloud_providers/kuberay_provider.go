@@ -45,6 +45,9 @@ const (
 	kubeRayLabelGroup        = "ray.io/group"
 	kubeRayLabelLaunchConfig = "ray.io/launch-config-hash"
 	kubeRayHeadGroup         = "headgroup"
+
+	defaultKubeRayCRDGroup   = "ray.io"
+	defaultKubeRayCRDVersion = "v1"
 )
 
 type kubeRayCluster struct {
@@ -112,6 +115,8 @@ type jsonPatchOp struct {
 type KubeRayProvider struct {
 	clusterName string
 	namespace   string
+	crdGroup    string
+	crdVersion  string
 	baseURL     string
 	tokenPath   string
 	httpClient  *http.Client
@@ -143,8 +148,27 @@ func NewKubeRayProvider(clusterName string, providerConfig map[string]any) (*Kub
 		return nil, fmt.Errorf("kuberay provider requires cluster_name")
 	}
 
+	crdGroup, _ := providerConfig["crd_group"].(string)
+	if strings.TrimSpace(crdGroup) == "" {
+		crdGroup = os.Getenv("KUBERAY_CRD_GROUP")
+	}
+	if strings.TrimSpace(crdGroup) == "" {
+		crdGroup = defaultKubeRayCRDGroup
+	}
+
+	crdVersion, _ := providerConfig["crd_version"].(string)
+	if strings.TrimSpace(crdVersion) == "" {
+		crdVersion = os.Getenv("KUBERAY_CRD_VER")
+	}
+	if strings.TrimSpace(crdVersion) == "" {
+		crdVersion = defaultKubeRayCRDVersion
+	}
+
 	host := os.Getenv("KUBERNETES_SERVICE_HOST")
 	port := os.Getenv("KUBERNETES_SERVICE_PORT")
+	if port == "" {
+		port = os.Getenv("KUBERNETES_SERVICE_PORT_HTTPS")
+	}
 	if port == "" {
 		port = "443"
 	}
@@ -152,7 +176,11 @@ func NewKubeRayProvider(clusterName string, providerConfig map[string]any) (*Kub
 		return nil, fmt.Errorf("KUBERNETES_SERVICE_HOST is not set")
 	}
 
-	caBytes, err := os.ReadFile(k8sSACAPath)
+	caPath := os.Getenv("RAY_KUBERAY_CA_CERT_PATH")
+	if strings.TrimSpace(caPath) == "" {
+		caPath = k8sSACAPath
+	}
+	caBytes, err := os.ReadFile(caPath)
 	if err != nil {
 		return nil, fmt.Errorf("read k8s CA certificate: %w", err)
 	}
@@ -161,16 +189,29 @@ func NewKubeRayProvider(clusterName string, providerConfig map[string]any) (*Kub
 		return nil, fmt.Errorf("failed to parse k8s CA certificate")
 	}
 
+	tlsCfg := &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+	clientCertPath := os.Getenv("RAY_KUBERAY_CLIENT_CERT_PATH")
+	clientKeyPath := os.Getenv("RAY_KUBERAY_CLIENT_KEY_PATH")
+	if clientCertPath != "" && clientKeyPath != "" {
+		cert, err := tls.LoadX509KeyPair(clientCertPath, clientKeyPath)
+		if err != nil {
+			return nil, fmt.Errorf("load kuberay client certificate: %w", err)
+		}
+		tlsCfg.Certificates = []tls.Certificate{cert}
+	}
+
 	client := &http.Client{
 		Timeout: 15 * time.Second,
 		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
+			TLSClientConfig: tlsCfg,
 		},
 	}
 
 	return &KubeRayProvider{
 		clusterName:       clusterName,
 		namespace:         ns,
+		crdGroup:          crdGroup,
+		crdVersion:        crdVersion,
 		baseURL:           "https://" + net.JoinHostPort(host, port),
 		tokenPath:         k8sSATokenPath,
 		httpClient:        client,
@@ -184,6 +225,8 @@ func newKubeRayProviderWithClient(clusterName, namespace, baseURL string, client
 	return &KubeRayProvider{
 		clusterName:       clusterName,
 		namespace:         namespace,
+		crdGroup:          defaultKubeRayCRDGroup,
+		crdVersion:        defaultKubeRayCRDVersion,
 		baseURL:           strings.TrimRight(baseURL, "/"),
 		httpClient:        client,
 		processedRequests: make(map[string]struct{}),
@@ -234,7 +277,16 @@ func (p *KubeRayProvider) doJSON(ctx context.Context, method, path, contentType 
 }
 
 func (p *KubeRayProvider) rayClusterPath() string {
-	return fmt.Sprintf("/apis/ray.io/v1/namespaces/%s/rayclusters/%s",
+	group := p.crdGroup
+	if group == "" {
+		group = defaultKubeRayCRDGroup
+	}
+	version := p.crdVersion
+	if version == "" {
+		version = defaultKubeRayCRDVersion
+	}
+	return fmt.Sprintf("/apis/%s/%s/namespaces/%s/rayclusters/%s",
+		url.PathEscape(group), url.PathEscape(version),
 		url.PathEscape(p.namespace), url.PathEscape(p.clusterName))
 }
 

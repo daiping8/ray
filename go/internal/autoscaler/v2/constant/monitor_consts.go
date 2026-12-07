@@ -32,6 +32,8 @@ const (
 
 	// Autoscaling configuration flags.
 	FlagsAutoscalingConfig = "autoscaling-config"
+	FlagsClusterName       = "cluster-name"
+	FlagsClusterNamespace  = "cluster-namespace"
 
 	// Logging configuration flags.
 	FlagsLoggingLevel             = "logging-level"

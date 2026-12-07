@@ -640,3 +640,25 @@ func FuzzRunMonitor_LogsDir(f *testing.F) {
 		}
 	})
 }
+
+func TestMonitorKubeRayClusterFlags(t *testing.T) {
+	cfg, err := parseMonitorConfig([]string{
+		"--gcs-address=127.0.0.1:6379",
+		"--logs-dir=/tmp/ray/logs",
+		"--cluster-name=ray-100core-go",
+		"--cluster-namespace=zenap",
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, "ray-100core-go", cfg.ClusterName)
+	assert.Equal(t, "zenap", cfg.ClusterNamespace)
+
+	t.Setenv("RAY_CLUSTER_NAME", "env-cluster")
+	t.Setenv("RAY_CLUSTER_NAMESPACE", "env-ns")
+	cfgEnv, err := parseMonitorConfig([]string{
+		"--gcs-address=127.0.0.1:6379",
+		"--logs-dir=/tmp/ray/logs",
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, "env-cluster", cfgEnv.ClusterName)
+	assert.Equal(t, "env-ns", cfgEnv.ClusterNamespace)
+}
