@@ -43,6 +43,15 @@ KUBERAY_KIND_WORKER = "worker"
 # the storage version; `ray.io/v1alpha1` has been feature-frozen since December 2023.
 KUBERAY_CRD_VER = os.getenv("KUBERAY_CRD_VER", "v1")
 
+# The KubeRay CRD group mirrors the Go-side fallback: honor KUBERAY_CRD_GROUP
+# first, then KUBERAY_CRD_GROUP_NAME (as injected by the daip operator), and
+# only then default to the upstream ray.io group.
+KUBERAY_CRD_GROUP = (
+    os.getenv("KUBERAY_CRD_GROUP")
+    or os.getenv("KUBERAY_CRD_GROUP_NAME")
+    or "ray.io"
+)
+
 KUBERAY_REQUEST_TIMEOUT_S = int(os.getenv("KUBERAY_REQUEST_TIMEOUT_S", 60))
 
 RAY_HEAD_POD_NAME = os.getenv("RAY_HEAD_POD_NAME")
@@ -284,7 +293,7 @@ def url_from_resource(
     if path.startswith("pods"):
         api_group = "/api/v1"
     elif path.startswith("rayclusters"):
-        api_group = "/apis/ray.io/" + kuberay_crd_version
+        api_group = "/apis/" + KUBERAY_CRD_GROUP + "/" + kuberay_crd_version
     else:
         raise NotImplementedError("Tried to access unknown entity at {}".format(path))
     return kubernetes_host + api_group + "/namespaces/" + namespace + "/" + path

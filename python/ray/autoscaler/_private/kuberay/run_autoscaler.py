@@ -1,8 +1,10 @@
+import json
 import logging
 import os
 import subprocess
 import sys
 import time
+import urllib.request
 from typing import Optional
 
 import ray
@@ -65,15 +67,71 @@ def _get_log_dir(gcs_client: GcsClient) -> str:
     return os.path.join(temp_dir, ray._private.ray_constants.SESSION_LATEST, "logs")
 
 
+def _maybe_configure_auth_mode_from_head(head_ip: str) -> bool:
+    """Detect the head dashboard authentication mode when RAY_AUTH_MODE is unset.
+
+    Returns True when this call set RAY_AUTH_MODE itself, which means the
+    process must be re-executed: the C++ AuthenticationTokenLoader singleton
+    caches ignore_auth_mode when _raylet.so loads (i.e. at `import ray`), so a
+    later os.environ update cannot reach it.
+    """
+    if os.environ.get("RAY_AUTH_MODE"):
+        return False
+    if os.environ.get("RAY_AUTH_TOKEN") or os.environ.get("RAY_AUTH_TOKEN_PATH"):
+        return False
+    auth_token_file = os.path.expanduser("~/.ray/auth_token")
+    if os.path.exists(auth_token_file):
+        return False
+
+    dashboard_port = os.environ.get("RAY_DASHBOARD_PORT", "8265")
+    url = f"http://{head_ip}:{dashboard_port}/api/authentication_mode"
+    try:
+        with urllib.request.urlopen(url, timeout=2) as resp:
+            if resp.status == 200:
+                payload = json.loads(resp.read().decode("utf-8"))
+                mode = payload.get("authentication_mode")
+                if mode == "disabled":
+                    os.environ["RAY_AUTH_MODE"] = "disabled"
+                    logger.info(
+                        "Detected RAY_AUTH_MODE=disabled from head dashboard (%s).",
+                        url,
+                    )
+                    return True
+    except Exception:
+        pass
+    return False
+
+
 def run_kuberay_autoscaler(
     cluster_name: str, cluster_namespace: str, gcs_address: Optional[str] = None
 ):
     """Wait until the Ray head container is ready. Then start the autoscaler."""
-    ray_address = canonicalize_bootstrap_address_or_die(
-        gcs_address or build_address(get_node_ip_address(), 6379)
-    )
     monitor_ip = get_node_ip_address()
+    raw_address = gcs_address or build_address(monitor_ip, 6379)
+    # Detect the cluster auth mode BEFORE any native GCS client is created:
+    # canonicalize_bootstrap_address_or_die below performs the first in-process
+    # GCS RPC, which constructs the process-wide AuthenticationTokenLoader
+    # singleton. If RAY_AUTH_MODE is set only after that point, the loader has
+    # already cached ignore_auth_mode=False and every later in-process RPC
+    # CHECK-fails even though os.environ was updated (the health-check
+    # subprocess still passes because it inherits the environment).
+    if _maybe_configure_auth_mode_from_head(raw_address.rsplit(":", 1)[0].strip("[]")):
+        # The C++ AuthenticationTokenLoader caches ignore_auth_mode when
+        # _raylet.so loads (i.e. at `import ray` at module top), so setting
+        # os.environ alone cannot reach it. Re-exec so the loader starts with
+        # the detected mode from process birth.
+        logger.info("Re-executing autoscaler with detected RAY_AUTH_MODE.")
+        os.execve(sys.executable, [sys.executable] + sys.argv, os.environ)
+    ray_address = canonicalize_bootstrap_address_or_die(raw_address)
+    head_host = ray_address.rsplit(":", 1)[0].strip("[]")
     while True:
+        if _maybe_configure_auth_mode_from_head(head_host):
+            # The C++ AuthenticationTokenLoader caches ignore_auth_mode when
+            # _raylet.so loads (i.e. at `import ray` at module top), which
+            # happens before this detection. Re-exec so the loader starts with
+            # the detected mode from process birth.
+            logger.info("Re-executing autoscaler with detected RAY_AUTH_MODE.")
+            os.execve(sys.executable, [sys.executable] + sys.argv, os.environ)
         try:
             # Autoscaler Ray version might not exactly match GCS version, so skip the
             # version check when checking GCS status.
