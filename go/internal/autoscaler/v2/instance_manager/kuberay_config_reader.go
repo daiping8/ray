@@ -152,6 +152,9 @@ func NewKubeRayConfigReader(clusterName, namespace string) (*KubeRayConfigReader
 
 	crdGroup := strings.TrimSpace(os.Getenv("KUBERAY_CRD_GROUP"))
 	if crdGroup == "" {
+		crdGroup = strings.TrimSpace(os.Getenv("KUBERAY_CRD_GROUP_NAME"))
+	}
+	if crdGroup == "" {
 		crdGroup = defaultKubeRayCRDGroup
 	}
 	crdVersion := strings.TrimSpace(os.Getenv("KUBERAY_CRD_VER"))

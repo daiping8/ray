@@ -153,6 +153,9 @@ func NewKubeRayProvider(clusterName string, providerConfig map[string]any) (*Kub
 		crdGroup = os.Getenv("KUBERAY_CRD_GROUP")
 	}
 	if strings.TrimSpace(crdGroup) == "" {
+		crdGroup = os.Getenv("KUBERAY_CRD_GROUP_NAME")
+	}
+	if strings.TrimSpace(crdGroup) == "" {
 		crdGroup = defaultKubeRayCRDGroup
 	}
 
