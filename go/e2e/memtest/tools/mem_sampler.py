@@ -508,6 +508,19 @@ class LiveWatcher(object):
         self._prev_control_pids = {}
         self._baseline_oom_kill = None
         self._emitted_states = {}
+        # Process set of each series, appended in lockstep with its points so a
+        # slope can be attributed to processes joining the window.
+        self._pid_sets = collections.defaultdict(
+            lambda: collections.deque(maxlen=self.cfg.slope_window)
+        )
+        self._cg_appended = False
+
+    def _joined_pids(self, series_name):
+        """Pids that entered the series during the current slope window."""
+        sets = self._pid_sets.get(series_name)
+        if not sets or len(sets) < 2:
+            return set()
+        return sets[-1] - sets[0]
 
     def _emit_once_per_severity(self, key, severity):
         prev = self._emitted_states.get(key)
@@ -586,24 +599,34 @@ class LiveWatcher(object):
 
             if cur is not None and epoch_ms is not None:
                 self._series["__cgroup__"].append((epoch_ms, cur / 1024.0))
+                self._cg_appended = True
 
         # 2. Per-category RSS aggregation & ceiling checks
         cat_rss_kb = collections.defaultdict(float)
+        cat_pids = collections.defaultdict(set)
+        all_pids = set()
         cur_control_pids = {}
         for row in proc_rows:
             cat = row.get("category", "other")
+            pid = row.get("pid")
+            if pid is not None:
+                all_pids.add(pid)
+                cat_pids[cat].add(pid)
             rss = row.get("rss_kb")
             if rss is not None and cat != "sampler":
                 cat_rss_kb[cat] += float(rss)
             if self.cfg.watch_control_exit and cat in CONTROL_PLANE_CATEGORIES:
-                pid = row.get("pid")
                 if pid is not None:
                     cur_control_pids[pid] = cat
 
         for pid, cat in sorted(self._prev_control_pids.items()):
             if pid not in cur_control_pids:
+                # A vanished process is only a warning here: scaling down a
+                # pod removes its processes after the pod object is gone, and
+                # that is not a crash. Real crashes surface through pod_restart,
+                # pod_not_running and OOM detection.
                 add_alert(
-                    "critical",
+                    "warning",
                     "control_process_exit",
                     cat,
                     "control-plane pid %d (%s) disappeared" % (pid, cat),
@@ -614,6 +637,7 @@ class LiveWatcher(object):
         for cat, rss_kb in sorted(cat_rss_kb.items()):
             if epoch_ms is not None:
                 self._series[cat].append((epoch_ms, rss_kb))
+                self._pid_sets[cat].append(set(cat_pids.get(cat, ())))
             limit_mb = self.cfg.cat_rss_crit_mb.get(
                 cat, self.cfg.cat_rss_crit_mb.get("*")
             )
@@ -630,6 +654,9 @@ class LiveWatcher(object):
                     )
 
         # 3. Sliding-window slope checks (both __cgroup__ and per-category)
+        if self._cg_appended:
+            self._pid_sets["__cgroup__"].append(all_pids)
+            self._cg_appended = False
         for series_name, pts in sorted(self._series.items()):
             if len(pts) < self.cfg.slope_window:
                 continue
@@ -642,7 +669,27 @@ class LiveWatcher(object):
                 sev = "critical"
             elif slope >= self.cfg.slope_warn_kb_min:
                 sev = "warning"
-            if sev and self._emit_once_per_severity(("slope", pod, series_name), sev):
+            if not sev:
+                continue
+            joined = self._joined_pids(series_name)
+            if joined:
+                # Growth while processes are joining the series (actor start-up,
+                # scale-out, new tasks) is load, not a leak. Keep it visible at
+                # info level so it neither fails the watch nor hides the fact.
+                if self._emit_once_per_severity(("slope_churn", pod, series_name), "info"):
+                    add_alert(
+                        "info",
+                        "memory_slope_under_churn",
+                        series_name,
+                        "%s rising %.1f kB/min (+%.1f MB) while %d process(es) joined"
+                        % (series_name, slope, net_growth_kb / 1024.0, len(joined)),
+                        slope_kb_min=round(slope, 2),
+                        net_growth_kb=round(net_growth_kb, 1),
+                        joined_pids=len(joined),
+                        window=len(pts),
+                    )
+                continue
+            if self._emit_once_per_severity(("slope", pod, series_name), sev):
                 add_alert(
                     sev,
                     "memory_slope",

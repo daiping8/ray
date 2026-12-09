@@ -157,7 +157,7 @@ case "$SUB" in
   watch)
     allowed_flags="--batch --outdir --kubeconfig --namespace --kubectl-server --pod-label --pod-python --sample-interval --watch-duration --fail-fast --cgroup-warn-pct --cgroup-crit-pct --container-limit-bytes --slope-window --slope-warn-kb-min --slope-crit-kb-min --min-growth-kb --cat-rss-crit-mb --dry-run" ;;
   aggregate)
-    allowed_flags="--batch --outdir --dry-run" ;;
+    allowed_flags="--batch --outdir --repeat-abs-floor-kb --dry-run" ;;
   gates)
     allowed_flags="--batch --outdir --head-node --container-limit-bytes --require-head --tags --timeline-total --load-duration --sample-duration --dry-run" ;;
   compare)
