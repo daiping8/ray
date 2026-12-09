@@ -652,3 +652,25 @@ func TestParseClusterStatusV2PopulatedReply(t *testing.T) {
 		t.Fatalf("resourceDemand = %+v", cs.resourceDemand)
 	}
 }
+
+func TestGCSHealthzHead(t *testing.T) {
+	mock := newMockGCS()
+	r, _, stop := newReportHead(t, mock)
+	defer stop()
+	g := NewGCSHealthzHead(r.client)
+	if g.Name() != "GCSHealthzHead" || !g.Healthy() {
+		t.Fatalf("unexpected name/health: %q %v", g.Name(), g.Healthy())
+	}
+	if err := g.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	if err := g.RegisterHTTP(mux); err != nil {
+		t.Fatal(err)
+	}
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest("GET", "/api/gcs_healthz", nil))
+	if rr.Code != http.StatusOK || rr.Body.String() != "success" {
+		t.Fatalf("got %d %q, want 200 success", rr.Code, rr.Body.String())
+	}
+}

@@ -258,7 +258,12 @@ func mapOrNil(m map[string]interface{}) interface{} {
 // handleGCSHealthz serves /api/gcs_healthz. It probes GCS liveness via
 // CheckAlive; a successful RPC yields 200 "success", anything else 503.
 func (r *ReportHead) handleGCSHealthz(w http.ResponseWriter, req *http.Request) {
-	if _, err := r.client.CheckAlive(req.Context(), nil); err != nil {
+	serveGCSHealthz(r.client, w, req)
+}
+
+// serveGCSHealthz writes the /api/gcs_healthz response for the given client.
+func serveGCSHealthz(client *head.GCSClient, w http.ResponseWriter, req *http.Request) {
+	if _, err := client.CheckAlive(req.Context(), nil); err != nil {
 		w.Header().Set("Content-Type", "application/text")
 		// Mirror the Python message "Health check failed: {e}".
 		http.Error(w, fmt.Sprintf("Health check failed: %v", err), http.StatusServiceUnavailable)
@@ -266,4 +271,35 @@ func (r *ReportHead) handleGCSHealthz(w http.ResponseWriter, req *http.Request) 
 	}
 	w.Header().Set("Content-Type", "application/text")
 	_, _ = w.Write([]byte("success"))
+}
+
+// GCSHealthzHead serves only /api/gcs_healthz. It is loaded in minimal mode,
+// where the full ReportHead is skipped, so the KubeRay head liveness probe
+// (which requires both /api/local_raylet_healthz and /api/gcs_healthz to
+// answer with "success") keeps working when the dashboard lacks its optional
+// dependencies.
+type GCSHealthzHead struct {
+	client *head.GCSClient
+}
+
+// NewGCSHealthzHead creates a GCSHealthzHead backed by the given GCS client.
+func NewGCSHealthzHead(client *head.GCSClient) *GCSHealthzHead {
+	return &GCSHealthzHead{client: client}
+}
+
+// Name returns the module name.
+func (g *GCSHealthzHead) Name() string { return "GCSHealthzHead" }
+
+// Start is a no-op; the module is stateless.
+func (g *GCSHealthzHead) Start(ctx context.Context) error { return nil }
+
+// Healthy reports the module health.
+func (g *GCSHealthzHead) Healthy() bool { return true }
+
+// RegisterHTTP registers /api/gcs_healthz.
+func (g *GCSHealthzHead) RegisterHTTP(mux *http.ServeMux) error {
+	mux.HandleFunc("GET /api/gcs_healthz", func(w http.ResponseWriter, req *http.Request) {
+		serveGCSHealthz(g.client, w, req)
+	})
+	return nil
 }

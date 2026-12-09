@@ -234,6 +234,11 @@ func runDashboard(ctx context.Context) error {
 				mods = append(mods, m)
 			}
 		}
+		// The Go dashboard also serves /api/gcs_healthz in minimal mode:
+		// the KubeRay default head liveness probe requires it, and a
+		// missing optional dependency (which makes services.py pass
+		// --minimal) must not put the head into a crash loop.
+		mods = append(mods, reporter.NewGCSHealthzHead(client))
 	} else if len(cfg.ModulesToLoad) == 0 {
 		for _, m := range allMods {
 			if !disabled[m.Name()] {
