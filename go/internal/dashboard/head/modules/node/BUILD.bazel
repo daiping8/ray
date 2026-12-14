@@ -22,7 +22,10 @@ go_library(
 
 go_test(
     name = "node_test",
-    srcs = ["node_test.go"],
+    srcs = [
+        "datacenter_eviction_test.go",
+        "node_test.go",
+    ],
     embed = [":node"],
     deps = [
         "//go/internal/dashboard/head",

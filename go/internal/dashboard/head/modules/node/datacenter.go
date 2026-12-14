@@ -18,9 +18,11 @@
 package node
 
 import (
+	"container/list"
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -57,7 +59,29 @@ const (
 	// Python RAY_DASHBOARD_STATS_PURGING_INTERVAL (default 600s, dashboard
 	// consts.py).
 	purgeInterval = 10 * time.Minute
+
+	// defaultMaxDeadNodesToCache and defaultMaxDestroyedActorsToCache bound
+	// how many DEAD node / DEAD actor records the cache retains. They match
+	// the Python dashboard (node_consts.MAX_DEAD_NODES_TO_CACHE and
+	// MAX_DESTROYED_ACTORS_TO_CACHE) and the GCS defaults, and are overridable
+	// with the same RAY_maximum_gcs_* environment variables.
+	defaultMaxDeadNodesToCache       = 1000
+	defaultMaxDestroyedActorsToCache = 100000
 )
+
+// envNonNegInt reads a non-negative integer from the environment, falling
+// back to def when the variable is unset or invalid.
+func envNonNegInt(name string, def int) int {
+	v := os.Getenv(name)
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return def
+	}
+	return n
+}
 
 // DataSource caches cluster state (nodes, actors, per-node physical stats)
 // refreshed by the GCS pubsub subscribers, aligned with the Python
@@ -84,6 +108,15 @@ type DataSource struct {
 	// the node update loop writes it once when the head node becomes ALIVE
 	// (aligned with Python node_head._registered_head_node_id).
 	registeredHeadNodeID string
+
+	// deadNodeQueue and destroyedActorQueue hold the ids of DEAD nodes and
+	// actors in the order they died. Once a queue exceeds its limit the oldest
+	// record is evicted from the cache, aligned with Python
+	// node_head._dead_node_queue / _destroyed_actors_queue. Guarded by mu.
+	deadNodeQueue       *list.List
+	destroyedActorQueue *list.List
+	maxDeadNodes        int
+	maxDestroyedActors  int
 }
 
 // NewDataSource creates a data source backed by the given GCS client and
@@ -99,6 +132,46 @@ func NewDataSource(client *head.GCSClient, nodeSub *head.NodeInfoSubscriber, act
 		stats:           map[string]map[string]interface{}{},
 		nodeStats:       map[string]*proto.GetNodeStatsReply{},
 		coreWorkerStats: map[string]*proto.CoreWorkerStats{},
+
+		deadNodeQueue:       list.New(),
+		destroyedActorQueue: list.New(),
+		maxDeadNodes:        envNonNegInt("RAY_maximum_gcs_dead_node_cached_count", defaultMaxDeadNodesToCache),
+		maxDestroyedActors:  envNonNegInt("RAY_maximum_gcs_destroyed_actor_cached_count", defaultMaxDestroyedActorsToCache),
+	}
+}
+
+// recordNodeLocked stores a node update and evicts the oldest DEAD node
+// records beyond the cache limit. A node is queued only on its transition to
+// DEAD so repeated DEAD updates do not enqueue it twice. The caller must hold
+// mu.
+func (d *DataSource) recordNodeLocked(id string, n *proto.GcsNodeInfo) {
+	prev := d.nodes[id]
+	d.nodes[id] = n
+	if n.GetState() != proto.GcsNodeInfo_DEAD || prev.GetState() == proto.GcsNodeInfo_DEAD {
+		return
+	}
+	d.deadNodeQueue.PushBack(id)
+	for d.deadNodeQueue.Len() > d.maxDeadNodes {
+		evicted := d.deadNodeQueue.Remove(d.deadNodeQueue.Front()).(string)
+		delete(d.nodes, evicted)
+		delete(d.nodeStats, evicted)
+		delete(d.stats, evicted)
+	}
+}
+
+// recordActorLocked stores an actor record and evicts the oldest DEAD actor
+// records beyond the cache limit. An actor is queued only on its transition to
+// DEAD. The caller must hold mu.
+func (d *DataSource) recordActorLocked(id string, a *proto.ActorTableData) {
+	prev := d.actors[id]
+	d.actors[id] = a
+	if a.GetState() != proto.ActorTableData_DEAD || prev.GetState() == proto.ActorTableData_DEAD {
+		return
+	}
+	d.destroyedActorQueue.PushBack(id)
+	for d.destroyedActorQueue.Len() > d.maxDestroyedActors {
+		evicted := d.destroyedActorQueue.Remove(d.destroyedActorQueue.Front()).(string)
+		delete(d.actors, evicted)
 	}
 }
 
@@ -116,7 +189,7 @@ func (d *DataSource) Start(ctx context.Context) error {
 	// Subscribe to node updates. A DEAD node is kept in the cache (aligned with
 	// Python _update_node, which moves dead nodes to _dead_node_queue and only
 	// evicts the oldest once the queue exceeds MAX_DEAD_NODES_TO_CACHE=1000);
-	// this period retains all dead nodes and eviction is left for later.
+	// recordNodeLocked applies the same bound.
 	if d.nodeSub != nil {
 		nodeCh, errCh := d.nodeSub.Updates(ctx)
 		go func() {
@@ -131,7 +204,7 @@ func (d *DataSource) Start(ctx context.Context) error {
 					nodeIDHex := hex.EncodeToString(n.NodeId)
 					d.mu.Lock()
 					prev := d.nodes[nodeIDHex]
-					d.nodes[nodeIDHex] = n
+					d.recordNodeLocked(nodeIDHex, n)
 					d.mu.Unlock()
 					d.persistHeadNodeID(ctx, n)
 					d.removeAgentAddr(ctx, n, prev)
@@ -448,10 +521,10 @@ func (d *DataSource) applyActorUpdate(a *proto.ActorTableData) {
 	if existing, ok := d.actors[id]; ok && a.State != proto.ActorTableData_DEPENDENCIES_UNREADY {
 		updated := goproto.Clone(existing).(*proto.ActorTableData)
 		copyActorStateColumns(updated, a)
-		d.actors[id] = updated
+		d.recordActorLocked(id, updated)
 		return
 	}
-	d.actors[id] = a
+	d.recordActorLocked(id, a)
 }
 
 // copyActorStateColumns copies the state columns of src into dst, aligned with
@@ -484,7 +557,7 @@ func (d *DataSource) initFromGCS(ctx context.Context) error {
 	if err == nil {
 		d.mu.Lock()
 		for _, n := range nodeReply.NodeInfoList {
-			d.nodes[hex.EncodeToString(n.NodeId)] = n
+			d.recordNodeLocked(hex.EncodeToString(n.NodeId), n)
 		}
 		d.mu.Unlock()
 		// Persist the head node id from the snapshot too, in case the head node
@@ -498,7 +571,7 @@ func (d *DataSource) initFromGCS(ctx context.Context) error {
 	if err == nil {
 		d.mu.Lock()
 		for _, a := range actorReply.ActorTableData {
-			d.actors[hex.EncodeToString(a.ActorId)] = a
+			d.recordActorLocked(hex.EncodeToString(a.ActorId), a)
 		}
 		d.mu.Unlock()
 	}
