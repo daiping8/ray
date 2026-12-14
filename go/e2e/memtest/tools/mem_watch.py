@@ -47,14 +47,24 @@ def evaluate_pod_statuses(pods_json, baseline_restarts):
         node = item.get("spec", {}).get("nodeName", "")
         status = item.get("status", {})
         phase = status.get("phase", "")
+        # A pod with deletionTimestamp is being scaled down or replaced: its
+        # processes exit before the pod object disappears, so neither a
+        # non-Running phase nor a vanished process means a crash. Skip it.
+        deleting = bool(meta.get("deletionTimestamp"))
 
-        if phase != "Running":
+        if phase != "Running" and not deleting:
+            # A scale-out pod that is still starting shows up as Pending. That
+            # is normal churn for an autoscaling group, so it is a warning: it
+            # stays in anomalies.jsonl but does not trip the fail-fast watch,
+            # which would otherwise stop a multi-day soak on every surge. A pod
+            # that never becomes ready still leaves a visible record here, and
+            # real crashes surface through pod_restart / OOM detection.
             alerts.append(
                 {
                     "ts_iso": now_iso,
                     "epoch_ms": epoch_ms,
                     "pod": pod,
-                    "severity": "critical",
+                    "severity": "warning",
                     "kind": "pod_not_running",
                     "category": "__pod__",
                     "message": "pod %s phase=%s" % (pod, phase),
@@ -105,7 +115,7 @@ def evaluate_pod_statuses(pods_json, baseline_restarts):
                     }
                 )
 
-        if phase == "Running":
+        if phase == "Running" and not deleting:
             node_type = labels.get("ray.io/node-type", "")
             container = "ray-head" if node_type == "head" else "ray-worker"
             running_targets.append((pod, container, node))
