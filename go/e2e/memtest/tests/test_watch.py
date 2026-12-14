@@ -277,3 +277,42 @@ def test_memtest_watch_dry_run(tmp_path):
     assert res.returncode == 0, res.stderr
     assert "PLAN: python3" in res.stdout
     assert "mem_watch.py" in res.stdout
+
+
+def test_evaluate_pod_statuses_pending_stuck_warns_once():
+    pods = {
+        "items": [
+            {
+                "metadata": {"name": "w2", "labels": {"ray.io/node-type": "worker"}},
+                "spec": {},
+                "status": {"phase": "Pending"},
+            }
+        ]
+    }
+    baseline = {}
+    pending = {}
+    kinds = lambda alerts: sorted(a["kind"] for a in alerts)  # noqa: E731
+
+    a0, _ = mem_watch.evaluate_pod_statuses(
+        pods, baseline, pending, pending_stuck_s=600, now_mono=1000.0
+    )
+    assert kinds(a0) == ["pod_not_running"]
+
+    a1, _ = mem_watch.evaluate_pod_statuses(
+        pods, baseline, pending, pending_stuck_s=600, now_mono=1700.0
+    )
+    assert kinds(a1) == ["pod_not_running", "pod_pending_stuck"]
+    stuck = [a for a in a1 if a["kind"] == "pod_pending_stuck"][0]
+    assert stuck["severity"] == "warning"
+    assert stuck["pending_s"] == 700
+
+    a2, _ = mem_watch.evaluate_pod_statuses(
+        pods, baseline, pending, pending_stuck_s=600, now_mono=1800.0
+    )
+    assert kinds(a2) == ["pod_not_running"]
+
+    # Once the pod is gone its tracking entry is dropped.
+    mem_watch.evaluate_pod_statuses(
+        {"items": []}, baseline, pending, pending_stuck_s=600, now_mono=1900.0
+    )
+    assert pending == {}

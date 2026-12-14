@@ -33,9 +33,26 @@ def _kubectl_cmd(kubeconfig, namespace, kubectl_server=""):
     return cmd
 
 
-def evaluate_pod_statuses(pods_json, baseline_restarts):
-    """Detect pod restarts, OOMKilled terminations, and non-Running phases."""
+def evaluate_pod_statuses(
+    pods_json,
+    baseline_restarts,
+    pending_since=None,
+    pending_stuck_s=0.0,
+    now_mono=None,
+):
+    """Detect pod restarts, OOMKilled terminations, and non-Running phases.
+
+    When ``pending_since`` (a dict owned by the caller) and a positive
+    ``pending_stuck_s`` are given, a pod that stays Pending longer than the
+    threshold raises a single ``pod_pending_stuck`` warning. Durations are
+    measured on the watcher's own monotonic clock from the first poll that saw
+    the pod Pending, so clock skew between the collector and the cluster does
+    not matter.
+    """
     alerts = []
+    if now_mono is None:
+        now_mono = time.monotonic()
+    seen_pending = set()
     running_targets = []
     now_iso = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
     epoch_ms = int(time.time() * 1000)
@@ -51,6 +68,27 @@ def evaluate_pod_statuses(pods_json, baseline_restarts):
         # processes exit before the pod object disappears, so neither a
         # non-Running phase nor a vanished process means a crash. Skip it.
         deleting = bool(meta.get("deletionTimestamp"))
+
+        if phase == "Pending" and not deleting and pending_since is not None:
+            seen_pending.add(pod)
+            first = pending_since.setdefault(pod, [now_mono, False])
+            waited = now_mono - first[0]
+            if pending_stuck_s > 0 and waited >= pending_stuck_s and not first[1]:
+                first[1] = True
+                alerts.append(
+                    {
+                        "ts_iso": now_iso,
+                        "epoch_ms": epoch_ms,
+                        "pod": pod,
+                        "severity": "warning",
+                        "kind": "pod_pending_stuck",
+                        "category": "__pod__",
+                        "message": "pod %s has been Pending for %d s"
+                        % (pod, int(waited)),
+                        "phase": phase,
+                        "pending_s": int(waited),
+                    }
+                )
 
         if phase != "Running" and not deleting:
             # A scale-out pod that is still starting shows up as Pending. That
@@ -119,6 +157,10 @@ def evaluate_pod_statuses(pods_json, baseline_restarts):
             node_type = labels.get("ray.io/node-type", "")
             container = "ray-head" if node_type == "head" else "ray-worker"
             running_targets.append((pod, container, node))
+
+    if pending_since is not None:
+        for pod in [p for p in pending_since if p not in seen_pending]:
+            del pending_since[pod]
 
     return alerts, running_targets
 
@@ -219,6 +261,12 @@ def main(argv=None):
     parser.add_argument("--slope-crit-kb-min", type=float, default=10240.0)
     parser.add_argument("--min-growth-kb", type=float, default=20480.0)
     parser.add_argument("--cat-rss-crit-mb", default="")
+    parser.add_argument(
+        "--pending-stuck-s",
+        type=float,
+        default=600.0,
+        help="Warn once when a pod stays Pending this long (0 disables).",
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
@@ -256,6 +304,7 @@ def main(argv=None):
     watchers = {}
     injected = set()
     baseline_restarts = {}
+    pending_since = {}
     stop_flag = [False]
 
     def _handle_sig(_signum, _frame):
@@ -295,7 +344,10 @@ def main(argv=None):
             else:
                 pods_json = json.loads(res.stdout)
                 pod_alerts, targets = evaluate_pod_statuses(
-                    pods_json, baseline_restarts
+                    pods_json,
+                    baseline_restarts,
+                    pending_since=pending_since,
+                    pending_stuck_s=args.pending_stuck_s,
                 )
                 for alert in pod_alerts:
                     sys.stderr.write(
