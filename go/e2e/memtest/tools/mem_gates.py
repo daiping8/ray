@@ -190,6 +190,39 @@ def check_drift(stress_dir, max_drift_kb_min):
     return ("drift", not leaks, "; ".join(leaks) or "ok")
 
 
+def check_thp(raw_dir, expect):
+    """Every sample must have been taken at the declared huge page mode.
+
+    `always` inflates head control-plane PSS by 2.3x to 4.5x (measured
+    2026-12-14), so a batch whose samples say otherwise is not comparable with
+    the rest of the suite. Batches collected before the sampler recorded the
+    mode have no column to check; they pass with a note instead of a verdict.
+    """
+    modes, huge = {}, []
+    for path in sorted(glob.glob(os.path.join(raw_dir, "*.cgroup.csv"))):
+        for row in _rows(path):
+            mode = (row.get("thp_mode") or "").strip()
+            if mode:
+                modes.setdefault(mode, []).append(os.path.basename(path))
+    for path in sorted(glob.glob(os.path.join(raw_dir, "*.csv"))):
+        if path.endswith(".cgroup.csv"):
+            continue
+        for row in _rows(path):
+            value = (row.get("anon_huge_kb") or "").strip()
+            if value and value not in ("0", "0.0"):
+                huge.append("%s pid=%s %s kB" % (os.path.basename(path), row.get("pid"), value))
+                break
+    if not modes:
+        return ("thp_caliber", True, "thp_mode not recorded in this batch (pre-20261214 evidence)")
+    wrong = {m: sorted(set(v)) for m, v in modes.items() if m != expect}
+    problems = []
+    if wrong:
+        problems.append("expected %s, saw %s" % (expect, wrong))
+    if expect == "never" and huge:
+        problems.append("huge pages present at never: %s" % huge[:3])
+    return ("thp_caliber", not problems, "; ".join(problems) or "ok (%s)" % expect)
+
+
 def check_judgements(checks_path):
     rows = _rows(checks_path)
     failures = []
@@ -228,6 +261,12 @@ def main(argv=None):
         help="minimum samples per judged category in the load phase",
     )
     parser.add_argument(
+        "--expect-thp",
+        default="never",
+        choices=("never", "always", "madvise"),
+        help="huge page mode the samples must have been taken at (default never)",
+    )
+    parser.add_argument(
         "--max-drift-kb-min",
         type=float,
         default=0.5,
@@ -248,6 +287,7 @@ def main(argv=None):
         check_drift(os.path.join(args.evidence, "stress"), args.max_drift_kb_min),
         check_nulls(agg),
         check_cgroup(raw),
+        check_thp(raw, args.expect_thp),
         check_judgements(checks),
         check_verdict_coverage(checks),
     ]

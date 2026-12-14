@@ -10,6 +10,31 @@ For functional coverage of the Go runtime (unit tests and the cluster smoke
 set), see CATALOG.md layers F-U and F-S and `go/e2e/run_fleet.sh`; this suite
 is the memory dimension.
 
+## Transparent huge pages
+
+Memory readings depend on the node's transparent huge page setting. With
+`enabled=always` an anonymous mapping is backed by whole 2 MiB pages on first
+touch, and the 2026-12-14 same-workload comparison put head control-plane PSS
+2.3x to 4.5x above the `never` values (`gcs_server` 201.1 vs 78.3 MiB,
+`raylet` 169.2 vs 37.7 MiB, `client_server` 217.5 vs 61.9 MiB). The suite
+therefore assumes `never`:
+
+```bash
+./memtest thp --batch b1 --kubeconfig "$KUBECONFIG" --namespace ray \
+  --outdir ./evidence --thp-action check --thp-mode never   # read-only audit
+./memtest thp --batch b1 --kubeconfig "$KUBECONFIG" --namespace ray \
+  --outdir ./evidence --thp-action set --thp-mode never     # flip every node
+```
+
+`--thp-action set` applies a one-shot privileged DaemonSet, prints the
+before/after value per node, then deletes it. The setting only affects mappings
+created afterwards, so **restart the Ray pods before sampling**. `precheck`
+re-checks every node and refuses to pass when they are not at `--thp-mode`,
+unless `--thp-mode always` was given explicitly: that is how a control group is
+declared, and `gates` then expects the samples to say `always` too. Every
+sample records the mode it was taken at (`thp_mode` in cgroup rows) plus
+`anon_huge_kb` per process, so a batch carries its own caliber.
+
 ## Requirements
 
 A Ray cluster managed by KubeRay, reachable through a kubeconfig you trust.
@@ -48,16 +73,17 @@ minimum rounds per case.
 
 | Phase | What it does |
 |---|---|
-| precheck | verifies cluster reachability, pod topology against `--num-heads`/`--num-workers`, and raylet presence |
+| precheck | verifies cluster reachability, pod topology against `--num-heads`/`--num-workers`, raylet presence, and the node THP mode against `--thp-mode` (default `never`) |
 | collect-worker | deploys one benchmark cluster and samples the worker container through its four phases |
 | collect-head | samples a continuous timeline under sustained load, head or worker target |
 | aggregate | folds raw samples into summaries, totals, and timeline data |
-| gates | runs the five validity gates from PROTOCOL.md |
+| gates | runs the validity gates from PROTOCOL.md, including `thp_caliber` |
 | compare | compares this batch against an earlier batch (`--against`) |
 | figures | renders the standard figure set |
 | report-table | renders the report tables from the aggregate |
 | report | assembles a functional (`--results run_fleet results.json ...`) or memory report from evidence, `--kind functional\|memory --lang en\|zh`; unfillable sections stay marked as to-be-completed |
 | archive | writes `provenance-<batch>.txt` with every effective parameter |
+| thp | reads (`--thp-action check`) or sets (`--thp-action set`) the node transparent huge page mode |
 
 Exit codes: 0 pass, 1 gate or collection failure, 2 usage or environment
 error. A missing required flag is named on stderr with exit 2; nothing has a

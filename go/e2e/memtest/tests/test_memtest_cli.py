@@ -14,10 +14,12 @@ MEMTEST = os.path.join(ROOT, "memtest")
 STUBBIN = os.path.join(TESTS, "bin")
 
 
-def run_memtest(args, with_stub=True):
+def run_memtest(args, with_stub=True, extra_env=None):
     env = dict(os.environ)
     if with_stub:
         env["PATH"] = STUBBIN + os.pathsep + env["PATH"]
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run([MEMTEST] + args, capture_output=True, text=True, env=env)
 
 
@@ -119,3 +121,38 @@ def test_archive_folds_run_params_and_commit(tmp_path):
     # The run's own parameter file is the provenance of record.
     assert "load_duration=600" in text and "load_tasks=7" in text
     assert "commit=" in text
+
+
+def test_thp_phase_dry_run_needs_no_cluster():
+    r = run_memtest(
+        ["thp", "--batch", "t1", "--kubeconfig", "/nonexistent",
+         "--namespace", "test", "--outdir", "/tmp/o", "--thp-action", "set",
+         "--dry-run"]
+    )
+    assert r.returncode == 0
+    assert "PLAN:" in r.stdout and "mem_thp.py" in r.stdout
+
+
+def test_precheck_fails_when_nodes_are_not_at_the_declared_mode():
+    # The suite defaults to never; a node at always must stop the run and point
+    # at the thp phase rather than quietly collecting inflated numbers.
+    env = {"STUB_THP_MODE": "always"}
+    r = run_memtest(["precheck"] + BASE, extra_env=env)
+    assert r.returncode == 2
+    assert "THP caliber check failed" in r.stdout
+    assert "--thp-action set" in r.stdout
+
+
+def test_precheck_accepts_an_explicit_control_group():
+    # Passing --thp-mode always is how a control group is declared: the run
+    # proceeds and says so, so the batch is not mistaken for the default caliber.
+    env = {"STUB_THP_MODE": "always"}
+    r = run_memtest(["precheck", "--thp-mode", "always"] + BASE, extra_env=env)
+    assert r.returncode == 0
+    assert "control group" in r.stdout
+
+
+def test_precheck_passes_at_never():
+    r = run_memtest(["precheck"] + BASE)
+    assert r.returncode == 0
+    assert "thp caliber" in r.stdout

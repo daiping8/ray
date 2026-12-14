@@ -3,6 +3,14 @@
 # worker pod Running, raylet present on exec. Matching is intentionally
 # pattern-based; the tests only need stable, plausible outputs.
 case "$*" in
+  # THP audit: one node, one running pod on it, and the knob at never. These
+  # must come before the generic pod/exec patterns below.
+  *"get nodes -o json"*)
+    echo '{"items":[{"metadata":{"name":"node-a"}}]}' ;;
+  *"--all-namespaces"*"-o json"*)
+    echo '{"items":[{"metadata":{"name":"stub-pod","namespace":"test","labels":{}},"spec":{"nodeName":"node-a","containers":[{"name":"stub-c"}]},"status":{"phase":"Running"}}]}' ;;
+  *"transparent_hugepage/enabled"*)
+    echo "always madvise [${STUB_THP_MODE:-never}]" ;;
   *"-l ray.io/node-type=worker"*|*"node-type=worker,"*)
     echo "memtest-worker-0" ;;
   *get*pods*|*get*pod\ *|*"-l ray.io/node-type=head"*)

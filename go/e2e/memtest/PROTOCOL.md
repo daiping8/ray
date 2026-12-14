@@ -70,7 +70,7 @@ script rejects a shape whose arc leaves less than 30 s of recovery.
 
 ## Gates
 
-A campaign must pass five gates before its comparisons are quotable. The
+A campaign must pass six gates before its comparisons are quotable. The
 `gates` phase runs them; exit code 1 names the failures.
 
 | Gate | Definition | Threshold |
@@ -80,6 +80,14 @@ A campaign must pass five gates before its comparisons are quotable. The
 | G3 control consistency | components that are not switched agree across implementations | relative difference at most 5% |
 | G4 leak slope | PSS slope over the tail of worker-scope timeline series; head timelines are observation scope (their post-load growth is documented head behavior, case M7) | at most 0.5 kB/min |
 | G5 cgroup consistency | the container-level cgroup series matches the sampled pod | wrong-cgroup detector, no numeric threshold |
+| G6 THP caliber | every sample was taken at the declared huge page mode (`--expect-thp`, default `never`), and at `never` no process holds `AnonHugePages`; batches collected before the sampler recorded the mode pass with a note | exact mode match |
+
+G6 exists because `always` inflates head control-plane PSS by 2.3x to 4.5x:
+the 2026-12-14 same-workload comparison measured `gcs_server` 201.1 vs 78.3
+MiB, `raylet` 169.2 vs 37.7 MiB and `client_server` 217.5 vs 61.9 MiB
+(`always` vs `never`). Changing the node knob only affects mappings created
+afterwards, so a batch whose Ray pods predate the change keeps the old caliber
+even though the node reads `never`; restart the pods before collecting.
 
 Components that fail G3 are demoted from control to observation and the
 comparison quotes them with that caveat rather than dropping them silently.
