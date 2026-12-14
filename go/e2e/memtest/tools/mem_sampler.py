@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Ray worker-node component memory sampler.
 
-Reads /proc only; pure standard library so it can run inside the image.
+Reads /proc and the transparent huge page knob under /sys; pure standard
+library so it can run inside the image.
 """
 
 import argparse
@@ -47,6 +48,10 @@ def read_status(pid, proc_root="/proc"):
 
 _SMAPS_FIELDS = {
     "Pss": "pss_kb",
+    # Transparent huge pages inflate PSS in 2 MiB steps and are collapsed by
+    # khugepaged on its own schedule, so a rise of a couple of MiB can be
+    # mapping changes rather than allocation. Recorded to tell the two apart.
+    "AnonHugePages": "anon_huge_kb",
     "Private_Clean": "private_clean_kb",
     "Private_Dirty": "private_dirty_kb",
     "Private_Hugetlb": "private_hugetlb_kb",
@@ -85,6 +90,24 @@ def uss_kb(smaps):
         + smaps.get("private_dirty_kb", 0)
         + smaps.get("private_hugetlb_kb", 0)
     )
+
+
+THP_ROOT = "/sys/kernel/mm/transparent_hugepage"
+
+
+def read_thp_mode(root=THP_ROOT):
+    """Return the active transparent huge page mode, or None when unreadable.
+
+    The knob is not namespaced, so inside a pod this reports the node's setting.
+    Only the bracketed active choice is kept: "always", "madvise" or "never".
+    """
+    text = _read_text(os.path.join(root, "enabled"))
+    if text is None:
+        return None
+    match = re.search(r"\[([^\]]+)\]", text)
+    if match is not None:
+        return match.group(1)
+    return text.strip() or None
 
 
 V2_STAT_FIELDS = {
@@ -391,6 +414,7 @@ PROCESS_COLUMNS = [
     "private_clean_kb",
     "shared_clean_kb",
     "swap_kb",
+    "anon_huge_kb",
     "vmhwm_kb",
     "ppid",
     "cpu_ticks",
@@ -415,6 +439,7 @@ CGROUP_COLUMNS = [
     "mem_kernel_bytes",
     "mem_slab_bytes",
     "cpu_usage_ns",
+    "thp_mode",
 ]
 
 CONTROL_PLANE_CATEGORIES = frozenset(
@@ -777,6 +802,7 @@ def process_row(ctx, pid, now=None):
         "private_clean_kb": (smaps or {}).get("private_clean_kb"),
         "shared_clean_kb": (smaps or {}).get("shared_clean_kb"),
         "swap_kb": (smaps or {}).get("swap_kb"),
+        "anon_huge_kb": (smaps or {}).get("anon_huge_kb"),
         "vmhwm_kb": status.get("vmhwm_kb"),
         "ppid": read_ppid(pid, ctx.proc_root),
         "cpu_ticks": read_cpu_ticks(pid, ctx.proc_root),
@@ -799,6 +825,9 @@ def cgroup_row(ctx, now=None):
         "category": "__cgroup__",
     }
     row.update(read_cgroup(ctx.cgroup_root) or {})
+    # Stamped on every cgroup row so an audit can tell whether a PSS run was
+    # taken with huge pages on, without trusting a note written afterwards.
+    row["thp_mode"] = read_thp_mode(getattr(ctx, "thp_root", THP_ROOT))
     return row
 
 
